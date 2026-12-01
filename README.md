@@ -4,6 +4,10 @@ A full-screen breathing exercise. As you breathe in, a line unfolds into nested 
 
 Live app: https://sandervandecruys.be/breathfold/
 
+## Sound
+
+Optional, from the sound menu (or press **M**). **Reed & drone**: a low, steady reed drone, in the manner of a duduk's *dam*, with a second reed that rises to the fifth as you breathe in and steps down to melt back into the drone as you breathe out. On a cyclic sigh the sip goes one step higher. **Drone only**: just the drone, swelling and opening with the in-breath. While heart rate is being measured at rest, only the still drone plays. All sound is synthesised in the browser.
+
 ## Heart rate
 
 Connect any sensor that broadcasts the standard Bluetooth Heart Rate Profile (Fitbit Air via Google Health → Connections → Share heart rate, chest straps, many watches). Needs Chrome or Edge on Android, Windows or Mac; iPhone browsers have no Web Bluetooth.

@@ -206,6 +206,11 @@
       <option value="12,5">Dodecagram</option>
       <option value="poly" selected>Polygons</option>
     </select>
+    <select id="sound" aria-label="Sound">
+      <option value="off">No sound</option>
+      <option value="reed">Reed &amp; drone</option>
+      <option value="drone">Drone only</option>
+    </select>
     <span class="spacer"></span>
     <span class="stat" id="stat">0 breaths · 0:00</span>
     <button id="fs" type="button">Full screen</button>
@@ -272,14 +277,14 @@
   const saved = store.get('unfolding-star', null);
   if (saved) {
     for (const k in sliders) if (saved[k] != null) sliders[k].value = saved[k];
-    for (const id of ['shape', 'len', 'measure']) if (saved[id] != null) $(id).value = saved[id];
+    for (const id of ['shape', 'len', 'measure', 'sound']) if (saved[id] != null) $(id).value = saved[id];
   }
   let star = $('shape').value.split(',').map(Number);
   // the user's own slider values; the adaptive mode borrows the sliders for display only
   const manual = { in: sliders.in.value, hi: sliders.hi.value, out: sliders.out.value, ho: sliders.ho.value };
   const lens = saved?.lens || {};          // session length remembered per mode
   const save = () => store.set('unfolding-star', {
-    ...manual, shape: $('shape').value, len: $('len').value, measure: $('measure').value,
+    ...manual, shape: $('shape').value, len: $('len').value, measure: $('measure').value, sound: $('sound').value,
     pattern: $('pattern').value, lens: { ...lens, [curMode]: $('len').value },
   });
 
@@ -346,6 +351,122 @@
       : session?.ad ? `${(60 / P).toFixed(1)} breaths a minute · set by your heart rate`
       : 'Starts at your own pace, then follows your heart rate';
   }
+
+  // ---- sound: a low reed drone (like a duduk's dam) with a second reed that follows the breath.
+  // Breathing in, the reed rises to the fifth and opens up; breathing out, it steps down and melts back
+  // into the drone. Everything is synthesised here, nothing is downloaded.
+  const sound = (() => {
+    const D3 = 146.83, F3 = 174.61, G3 = 196, A3 = 220, C4 = 261.63;
+    let ac = null, kind = 'off', drone = null, lead = null, master = null;
+    let state = 'silent', lastIdx = -1, lastT = 0;
+
+    function build() {
+      ac = new (window.AudioContext || window.webkitAudioContext)();
+      // a reed's spectrum: a strong fundamental, odd partials a little louder than even ones
+      const amps = [0, 1, 0.55, 0.7, 0.35, 0.42, 0.2, 0.22, 0.1, 0.11, 0.05, 0.05, 0.03, 0.02];
+      const wave = ac.createPeriodicWave(new Float32Array(amps.length), Float32Array.from(amps));
+      const noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+      const nd = noise.getChannelData(0);
+      for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+      // a soft, dark room
+      const len = Math.floor(ac.sampleRate * 3), ir = ac.createBuffer(2, len, ac.sampleRate);
+      for (let c = 0; c < 2; c++) {
+        const d = ir.getChannelData(c); let lp = 0;
+        for (let i = 0; i < len; i++) { lp += 0.2 * ((Math.random() * 2 - 1) - lp); d[i] = lp * Math.exp(-i / (ac.sampleRate * 0.75)); }
+      }
+      master = ac.createGain(); master.gain.value = 0; master.connect(ac.destination);
+      const bus = ac.createGain(), room = ac.createConvolver(), wet = ac.createGain();
+      room.buffer = ir; wet.gain.value = 0.4;
+      bus.connect(master); bus.connect(room).connect(wet).connect(master);
+
+      const voice = (f, vib) => {
+        const osc = ac.createOscillator(); osc.setPeriodicWave(wave); osc.frequency.value = f;
+        const lfo = ac.createOscillator(); lfo.frequency.value = vib ? 4.7 : 0.11;     // vibrato, or a slow drift
+        const depth = ac.createGain(); depth.gain.value = vib ? 0 : 0.35;
+        lfo.connect(depth).connect(osc.frequency);
+        const n = ac.createBufferSource(); n.buffer = noise; n.loop = true;            // air through the reed
+        const nf = ac.createBiquadFilter(); nf.type = 'bandpass'; nf.frequency.value = 1700; nf.Q.value = 0.8;
+        const ng = ac.createGain(); ng.gain.value = 0.045;
+        const nasal = ac.createBiquadFilter(); nasal.type = 'peaking'; nasal.frequency.value = 620; nasal.Q.value = 1.1; nasal.gain.value = 5;
+        const tone = ac.createBiquadFilter(); tone.type = 'lowpass'; tone.Q.value = 0.5; tone.frequency.value = 800;
+        const env = ac.createGain(); env.gain.value = 0;
+        n.connect(nf).connect(ng).connect(nasal); osc.connect(nasal); nasal.connect(tone).connect(env).connect(bus);
+        osc.start(); lfo.start(); n.start(0, Math.random() * 2);
+        return { osc, depth, tone, env };
+      };
+      drone = voice(D3, false);
+      lead = voice(A3, true);
+    }
+
+    const now = () => ac.currentTime;
+    const fix = p => { const t = now(); p.cancelScheduledValues(t); p.setValueAtTime(p.value, t); };
+    const to = (p, v, at, tc) => { fix(p); p.setTargetAtTime(v, at, Math.max(0.03, tc)); };
+
+    function setState(s) {
+      if (s === state) return;
+      state = s;
+      const t = now();
+      to(master.gain, s === 'silent' ? 0 : 0.24, t, s === 'silent' ? 0.25 : 0.8);
+      if (s !== 'breathe') {                       // no pacing: the reed rests, the drone stays still and low
+        to(lead.env.gain, 0, t, 0.4);
+        to(drone.env.gain, 0.36, t, 0.8); to(drone.tone.frequency, 750, t, 0.8);
+      }
+      lastIdx = -1;
+    }
+
+    // a new phase begins with `left` seconds to go
+    function phase(key, left, soft, sip) {
+      const t = now(), peak = soft ? 0.32 : 0.5, only = kind === 'drone';
+      const dl = only ? { in: 0.72, hi: 0.66, out: 0.42, ho: 0.42 } : { in: 0.5, hi: 0.48, out: 0.42, ho: 0.42 };
+      const db = only ? { in: 1700, hi: 1500, out: 650, ho: 650 } : { in: 1200, hi: 1100, out: 750, ho: 750 };
+      to(drone.env.gain, dl[key], t, left * 0.35);
+      to(drone.tone.frequency, db[key], t, left * 0.35);
+      const f = lead.osc.frequency, g = lead.env.gain;
+      if (only) { to(g, 0, t, 0.3); return; }
+      if (key === 'in') {
+        fix(f);
+        if (g.value < 0.03) { f.setValueAtTime(G3, t); f.setTargetAtTime(A3, t + 0.15, 0.06); }   // a small slide up into the note
+        else f.setTargetAtTime(A3, t, 0.08);
+        to(g, peak, t, left * 0.3);
+        to(lead.tone.frequency, 1900, t, left * 0.35);
+        to(lead.depth.gain, 0, t, 0.1); lead.depth.gain.setTargetAtTime(A3 * 0.004, t + left * 0.5, 0.8);   // vibrato blooms late
+      } else if (key === 'hi') {
+        if (sip) { to(f, C4, t, 0.07); to(g, peak * 1.05, t, 0.3); }        // the sigh's second sip goes one step higher
+        else to(g, peak * 0.7, t, left * 0.3);
+      } else if (key === 'out') {
+        fix(f);
+        if (sip) f.setTargetAtTime(A3, t, 0.08);
+        f.setTargetAtTime(F3, t + left * 0.3, 0.07);
+        f.setTargetAtTime(D3, t + left * 0.62, 0.09);                           // home, into the drone
+        to(g, peak * 0.85, t, 0.3); g.setTargetAtTime(0, t + left * 0.42, left * 0.17);
+        to(lead.tone.frequency, 700, t, left * 0.4);
+        to(lead.depth.gain, 0, t + left * 0.5, left * 0.2);
+      } else {
+        to(g, 0, t, 0.3);
+      }
+    }
+
+    return {
+      get kind() { return kind; },
+      set(k) {
+        kind = k;
+        if (k === 'off') { if (ac) setState('silent'); return; }
+        if (!ac) build();
+        ac.resume?.();
+        state = 'x';                             // re-apply on the next frame
+      },
+      wake() { if (kind !== 'off' && ac?.state === 'suspended') ac.resume(); },
+      peek: () => ac && { state: ac.state, master: +master.gain.value.toFixed(3), lead: +lead.env.gain.value.toFixed(3), note: +lead.osc.frequency.value.toFixed(1), drone: +drone.env.gain.value.toFixed(3) },
+      // called every frame: s is 'breathe' (pacing), 'steady' (rest measurements) or 'silent'
+      update(s, idx, ph, t, soft, sip) {
+        if (!ac) return;
+        setState(kind === 'off' ? 'silent' : s);
+        if (state !== 'breathe') return;
+        if (idx !== lastIdx || t < lastT - 0.05) phase(ph.key, Math.max(0.3, ph.d - t), soft, sip);
+        lastIdx = idx; lastT = t;
+      },
+    };
+  })();
 
   // ---- timing
   let running = true, phaseIdx = 0, phaseT = 0, last = performance.now();
@@ -1434,6 +1555,7 @@ void main(){
     }
 
     const stillMeasuring = session ? session.stage !== 'breathe' : mode() === 'justrest';
+    sound.update(!running ? 'silent' : stillMeasuring ? 'steady' : 'breathe', phaseIdx, ph, phaseT, mode() === 'adaptive', sighing());
     restScene?.show(stillMeasuring, now);
     if (stillMeasuring) {
       if (restScene) { restScene.render(now); ctx.clearRect(0, 0, W, H); }
@@ -1468,6 +1590,11 @@ void main(){
   for (const k in sliders) sliders[k].addEventListener('input', () => { manual[k] = sliders[k].value; $('pattern').value = matchPattern(); syncOutputs(); save(); });
   $('shape').addEventListener('change', () => { star = $('shape').value.split(',').map(Number); save(); });
   $('len').addEventListener('change', save);
+  $('sound').addEventListener('change', () => { sound.set($('sound').value); save(); });
+  // browsers only start audio after a tap or key press, so a remembered sound choice waits for the first one
+  let soundArmed = $('sound').value !== 'off';
+  const armSound = () => { if (soundArmed) { soundArmed = false; sound.set($('sound').value); } else sound.wake(); };
+  addEventListener('pointerdown', armSound, true); addEventListener('keydown', armSound, true);
   $('measure').addEventListener('change', save);
   $('pattern').addEventListener('change', () => {
     const sel = $('pattern').value;
@@ -1510,6 +1637,12 @@ void main(){
     if (['SELECT', 'INPUT', 'BUTTON'].includes(e.target.tagName)) return;
     if (e.code === 'Space') { e.preventDefault(); session?.stage === 'tap' ? tapBreath() : toggle(); }
     else if (e.key === 'f' || e.key === 'F') fullscreen();
+    else if (e.key === 'm' || e.key === 'M') {             // m: sound on or off
+      const cur = $('sound').value;
+      $('sound').value = cur === 'off' ? (store.get('breathfold-sound-last', 'reed')) : 'off';
+      if (cur !== 'off') store.set('breathfold-sound-last', cur);
+      $('sound').dispatchEvent(new Event('change'));
+    }
     else if (e.key === 'Escape' && !$('results').hidden) $('results').hidden = true;
   });
   cv.addEventListener('dblclick', () => { if (session?.stage !== 'tap') fullscreen(); });
@@ -1565,6 +1698,7 @@ void main(){
     window.__rest = restScene;          // and a single frame of the rest scene
     hr.connected = true; hr.device = { name: 'Demo sensor' }; $('pulse').hidden = false; demoHist = [];
     window.__session = () => session;   // lets a test inspect the adaptive controller
+    window.__sound = sound;             // and the sound engine
     $('connect').disabled = true; $('connect').textContent = 'Demo sensor'; refreshMode();
     let t = 0;
     setInterval(() => {
