@@ -6,7 +6,7 @@ Live app: https://sandervandecruys.be/breathfold/
 
 ## Sound
 
-Optional, from the sound menu (or press **M**). **Reed & drone**: a low, steady reed drone, in the manner of a duduk's *dam*, with a second reed that rises to the fifth as you breathe in and steps down to melt back into the drone as you breathe out. On a cyclic sigh the sip goes one step higher. **Drone only**: just the drone, swelling and opening with the in-breath. While heart rate is being measured at rest, only the still drone plays. All sound is synthesised in the browser.
+Optional, from the sound menu (or press **M**). **Reed & drone**: a low, steady reed drone, in the manner of a duduk's *dam*, with a short reed phrase marking the start of each phase: sliding up to A as you breathe in, a softer C for a hold, sliding down to D as you breathe out, and a low, quiet A for the rest. **Drone only**: just the drone, swelling and opening with the in-breath. While heart rate is being measured at rest, only the still drone plays. All sound is synthesised in the browser.
 
 ## Heart rate
 
