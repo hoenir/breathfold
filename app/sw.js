@@ -1,10 +1,11 @@
 // Offline shell: app files are cached on install; fonts are cached the first time they load.
-const CACHE = 'breathfold-v31';
+const CACHE = 'breathfold-v32';
 const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png',
   'sounds/duduk-drone.mp3', 'sounds/duduk-in.mp3', 'sounds/duduk-hold.mp3', 'sounds/duduk-out.mp3', 'sounds/duduk-rest.mp3'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // cache: 'reload' skips the browser's own HTTP cache, so a new version never installs stale files
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
