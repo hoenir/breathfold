@@ -383,7 +383,7 @@
       const subWave = ac.createPeriodicWave(new Float32Array(4), Float32Array.from([0, 1, 0.18, 0.05]));
       const voice = (f, vib, sub) => {
         const osc = ac.createOscillator(); osc.setPeriodicWave(wave); osc.frequency.value = f;
-        const lfo = ac.createOscillator(); lfo.frequency.value = vib ? 4.7 : 0.11;     // vibrato, or a slow drift
+        const lfo = ac.createOscillator(); lfo.frequency.value = vib ? 3.8 : 0.11;     // vibrato, or a slow drift
         const depth = ac.createGain(); depth.gain.value = vib ? 0 : 0.35;
         lfo.connect(depth).connect(osc.frequency);
         const n = ac.createBufferSource(); n.buffer = noise; n.loop = true;            // air through the reed
