@@ -208,8 +208,8 @@
     </select>
     <select id="sound" aria-label="Sound">
       <option value="off">No sound</option>
-      <option value="reed">Reed &amp; drone</option>
-      <option value="drone">Drone only</option>
+      <option value="reed">Duduk</option>
+      <option value="drone">Duduk drone only</option>
     </select>
     <span class="spacer"></span>
     <span class="stat" id="stat">0 breaths · 0:00</span>
@@ -352,104 +352,86 @@
       : 'Starts at your own pace, then follows your heart rate';
   }
 
-  // ---- sound: a low reed drone (like a duduk's dam) with a second reed that follows the breath.
-  // Each phase is marked by a short reed phrase (in: up to A, hold: C, out: down to D, rest: low A) over a
-  // drone that swells a little with the breath. Everything is synthesised here, nothing is downloaded.
+  // ---- sound: a recorded duduk. A low drone (cut from a bass duduk's held notes and looped) runs
+  // underneath, and each phase is marked by one short played note: in F (with the player's own little
+  // slide up into it), hold E, out C (with its natural fading release), rest a soft low D.
+  // Recordings: Freesound 352572 (ethnictune) and 112774 (rivv3t), both CC0.
   const sound = (() => {
-    const A2 = 110, D3 = 146.83, F3 = 174.61, G3 = 196, A3 = 220, C4 = 261.63;
-    let ac = null, kind = 'off', drone = null, lead = null, master = null;
-    let state = 'silent', lastIdx = -1, lastT = 0;
+    const FILES = ['drone', 'in', 'hold', 'out', 'rest'];
+    let ac = null, kind = 'off', master = null, bus = null, bufs = null, dGain = null, dTone = null;
+    let state = 'silent', lastIdx = -1, lastT = 0, notes = [];
 
     function build() {
-      ac = new (window.AudioContext || window.webkitAudioContext)();
-      // a warm reed: a strong fundamental and a smooth, quick roll-off (no odd-partial buzz)
-      const amps = [0, 1, 0.42, 0.26, 0.14, 0.08, 0.045, 0.025, 0.012, 0.006];
-      const wave = ac.createPeriodicWave(new Float32Array(amps.length), Float32Array.from(amps));
-      const noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
-      const nd = noise.getChannelData(0);
-      for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
-      // a soft, dark room
-      const len = Math.floor(ac.sampleRate * 3), ir = ac.createBuffer(2, len, ac.sampleRate);
+      ac = new (window.AudioContext || window.webkitAudioContext)();   // made inside the tap, so browsers allow it
+      master = ac.createGain(); master.gain.value = 0; master.connect(ac.destination);
+      // a little extra room, kept small: the recordings have their own
+      const len = Math.floor(ac.sampleRate * 2.2), ir = ac.createBuffer(2, len, ac.sampleRate);
       for (let c = 0; c < 2; c++) {
         const d = ir.getChannelData(c); let lp = 0;
-        for (let i = 0; i < len; i++) { lp += 0.2 * ((Math.random() * 2 - 1) - lp); d[i] = lp * Math.exp(-i / (ac.sampleRate * 0.75)); }
+        for (let i = 0; i < len; i++) { lp += 0.25 * ((Math.random() * 2 - 1) - lp); d[i] = lp * Math.exp(-i / (ac.sampleRate * 0.5)); }
       }
-      master = ac.createGain(); master.gain.value = 0; master.connect(ac.destination);
-      const bus = ac.createGain(), room = ac.createConvolver(), wet = ac.createGain();
-      room.buffer = ir; wet.gain.value = 0.4;
+      bus = ac.createGain();
+      const room = ac.createConvolver(), wet = ac.createGain();
+      room.buffer = ir; wet.gain.value = 0.22;
       bus.connect(master); bus.connect(room).connect(wet).connect(master);
-
-      // a round, nearly pure tone for the octave below the drone
-      const subWave = ac.createPeriodicWave(new Float32Array(4), Float32Array.from([0, 1, 0.18, 0.05]));
-      const voice = (f, vib, sub) => {
-        const osc = ac.createOscillator(); osc.setPeriodicWave(wave); osc.frequency.value = f;
-        const lfo = ac.createOscillator(); lfo.frequency.value = vib ? 3.8 : 0.11;     // vibrato, or a slow drift
-        const depth = ac.createGain(); depth.gain.value = vib ? 0 : 0.35;
-        lfo.connect(depth).connect(osc.frequency);
-        const n = ac.createBufferSource(); n.buffer = noise; n.loop = true;            // air through the reed
-        const nf = ac.createBiquadFilter(); nf.type = 'bandpass'; nf.frequency.value = 1100; nf.Q.value = 0.7;
-        const ng = ac.createGain(); ng.gain.value = 0.03;
-        const nasal = ac.createBiquadFilter(); nasal.type = 'peaking'; nasal.frequency.value = 480; nasal.Q.value = 0.8; nasal.gain.value = 2.5;
-        const soft = ac.createBiquadFilter(); soft.type = 'lowpass'; soft.frequency.value = 1600; soft.Q.value = 0.5;   // a second slope takes off any edge
-        const tone = ac.createBiquadFilter(); tone.type = 'lowpass'; tone.Q.value = 0.5; tone.frequency.value = 600;
-        const env = ac.createGain(); env.gain.value = 0;
-        n.connect(nf).connect(ng).connect(nasal); osc.connect(nasal); nasal.connect(soft).connect(tone).connect(env).connect(bus);
-        if (sub) {                                   // body: an octave lower, drifting with the drone
-          const low = ac.createOscillator(); low.setPeriodicWave(subWave); low.frequency.value = f / 2;
-          const half = ac.createGain(); half.gain.value = 0.5; depth.connect(half).connect(low.frequency);
-          const lg = ac.createGain(); lg.gain.value = sub;
-          low.connect(lg).connect(tone); low.start();
-        }
-        osc.start(); lfo.start(); n.start(0, Math.random() * 2);
-        return { osc, depth, tone, env };
-      };
-      drone = voice(D3, false, 0.55);
-      lead = voice(A3, true);
+      dTone = ac.createBiquadFilter(); dTone.type = 'lowpass'; dTone.frequency.value = 1400; dTone.Q.value = 0.5;
+      dGain = ac.createGain(); dGain.gain.value = 0;
+      dTone.connect(dGain).connect(bus);
+      Promise.all(FILES.map(f => fetch(`sounds/duduk-${f}.mp3`).then(r => r.arrayBuffer())
+        .then(b => new Promise((ok, no) => ac.decodeAudioData(b, ok, no))).then(buf => [f, buf])))
+        .then(list => {
+          bufs = Object.fromEntries(list);
+          // the drone file holds a 16 s loop with a second of wrap-round either side
+          const src = ac.createBufferSource();
+          src.buffer = bufs.drone; src.loop = true; src.loopStart = 1; src.loopEnd = 17;
+          src.connect(dTone); src.start(0, 1 + Math.random() * 15);
+          state = 'x'; lastIdx = -1;
+        })
+        .catch(() => { bufs = null; });
     }
 
     const now = () => ac.currentTime;
-    const fix = p => { const t = now(); p.cancelScheduledValues(t); p.setValueAtTime(p.value, t); };
-    const to = (p, v, at, tc) => { fix(p); p.setTargetAtTime(v, at, Math.max(0.03, tc)); };
+    const to = (p, v, at, tc) => { const t = now(); p.cancelScheduledValues(t); p.setValueAtTime(p.value, t); p.setTargetAtTime(v, at, Math.max(0.03, tc)); };
 
     function setState(s) {
       if (s === state) return;
       state = s;
       const t = now();
-      to(master.gain, s === 'silent' ? 0 : 0.3, t, s === 'silent' ? 0.25 : 0.8);
-      if (s !== 'breathe') {                       // no pacing: the reed rests, the drone stays still and low
-        to(lead.env.gain, 0, t, 0.4);
-        to(drone.env.gain, 0.36, t, 0.8); to(drone.tone.frequency, 560, t, 0.8);
+      to(master.gain, s === 'silent' ? 0 : 0.9, t, s === 'silent' ? 0.3 : 0.8);
+      if (s !== 'breathe') {                     // no pacing: notes stop, the drone stays still and low
+        notes.forEach(n => to(n.gain, 0, t, 0.3));
+        to(dGain.gain, 0.42, t, 0.8); to(dTone.frequency, 1200, t, 0.8);
       }
       lastIdx = -1;
     }
 
-    // a new phase begins with `left` seconds to go
+    // one played note: it comes in gently and fades before the phase ends
+    function play(name, level, left, rate = 1) {
+      const b = bufs[name], t = now();
+      const src = ac.createBufferSource(); src.buffer = b; src.playbackRate.value = rate;
+      const g = ac.createGain();
+      const len = Math.min(b.duration / rate, Math.max(0.8, left));
+      g.gain.setValueAtTime(0, t);
+      g.gain.setTargetAtTime(level, t, 0.07);
+      if (len < b.duration / rate - 0.2) g.gain.setTargetAtTime(0, t + len * 0.6, len * 0.14);
+      src.connect(g).connect(bus);
+      src.start(t); src.stop(t + len + 0.6);
+      notes.push(g); src.onended = () => { notes = notes.filter(n => n !== g); g.disconnect(); };
+    }
+
     function phase(key, left, soft, sip) {
-      const t = now(), peak = soft ? 0.24 : 0.36, only = kind === 'drone';
-      const dl = only ? { in: 0.72, hi: 0.66, out: 0.42, ho: 0.42 } : { in: 0.5, hi: 0.48, out: 0.42, ho: 0.42 };
-      const db = only ? { in: 1100, hi: 1000, out: 500, ho: 500 } : { in: 800, hi: 760, out: 560, ho: 560 };
-      to(drone.env.gain, dl[key], t, left * 0.35);
-      to(drone.tone.frequency, db[key], t, left * 0.35);
-      const f = lead.osc.frequency, g = lead.env.gain;
-      if (only) { to(g, 0, t, 0.3); return; }
-      // every phase gets one short reed phrase at its start, then only the drone carries on:
-      // in slides up to A, hold sits higher on C, out slides down to D, rest is a low, quiet A.
-      const len = Math.min(1.6, Math.max(0.6, left * 0.5));
-      const note = (from, target, level, bright) => {
-        fix(f);
-        f.setValueAtTime(from, t);
-        if (target !== from) f.setTargetAtTime(target, t + 0.12, 0.16);   // an unhurried slide
-        fix(g);
-        g.setTargetAtTime(level, t, 0.2);                 // a slow swell in
-        g.setTargetAtTime(0, t + len * 0.5, len * 0.32);  // and a long fade out
-        to(lead.tone.frequency, bright, t, 0.1);
-        to(lead.depth.gain, 0, t, 0.05);
-        lead.depth.gain.setTargetAtTime(target * 0.0035, t + len * 0.4, 0.4);   // a touch of vibrato as the note settles
-      };
-      if (key === 'in') note(G3, A3, peak, 1100);
-      else if (key === 'hi') note(sip ? A3 : C4, C4, peak * (sip ? 0.95 : 0.7), 1000);   // a cyclic sigh's sip slides up to it
-      else if (key === 'out') note(F3, D3, peak * 0.9, 800);
-      else note(A2, A2, peak * 0.6, 520);
+      const t = now(), only = kind === 'drone';
+      // the drone leans in a little with the in-breath; on its own it swells more, as the only cue
+      const dl = only ? { in: 0.66, hi: 0.6, out: 0.4, ho: 0.38 } : { in: 0.46, hi: 0.45, out: 0.42, ho: 0.4 };
+      const db = only ? { in: 2600, hi: 2200, out: 900, ho: 800 } : { in: 1600, hi: 1500, out: 1200, ho: 1100 };
+      to(dGain.gain, dl[key], t, left * 0.35);
+      to(dTone.frequency, db[key], t, left * 0.35);
+      if (only) return;
+      const lv = soft ? 0.36 : 0.5;
+      if (key === 'in') play('in', lv, left);
+      else if (key === 'hi') sip ? play('in', lv * 0.9, left, 1.1225) : play('hold', lv * 0.8, left);   // a sigh's sip: one step higher
+      else if (key === 'out') play('out', lv, left);
+      else play('rest', lv * 0.9, left);
     }
 
     return {
@@ -459,13 +441,13 @@
         if (k === 'off') { if (ac) setState('silent'); return; }
         if (!ac) build();
         ac.resume?.();
-        state = 'x';                             // re-apply on the next frame
+        state = 'x';
       },
       wake() { if (kind !== 'off' && ac?.state === 'suspended') ac.resume(); },
-      peek: () => ac && { state: ac.state, master: +master.gain.value.toFixed(3), lead: +lead.env.gain.value.toFixed(3), note: +lead.osc.frequency.value.toFixed(1), drone: +drone.env.gain.value.toFixed(3) },
+      peek: () => ac && { state: ac.state, time: +ac.currentTime.toFixed(2), loaded: !!bufs, master: +master.gain.value.toFixed(3), drone: +dGain.gain.value.toFixed(3), notes: notes.length, noteLevel: notes.map(n => +n.gain.value.toFixed(3)) },
       // called every frame: s is 'breathe' (pacing), 'steady' (rest measurements) or 'silent'
       update(s, idx, ph, t, soft, sip) {
-        if (!ac) return;
+        if (!ac || !bufs) return;
         setState(kind === 'off' ? 'silent' : s);
         if (state !== 'breathe') return;
         if (idx !== lastIdx || t < lastT - 0.05) phase(ph.key, Math.max(0.3, ph.d - t), soft, sip);

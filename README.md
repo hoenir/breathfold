@@ -6,7 +6,9 @@ Live app: https://sandervandecruys.be/breathfold/
 
 ## Sound
 
-Optional, from the sound menu (or press **M**). **Reed & drone**: a low, steady reed drone, in the manner of a duduk's *dam*, with a short reed phrase marking the start of each phase: sliding up to A as you breathe in, a softer C for a hold, sliding down to D as you breathe out, and a low, quiet A for the rest. **Drone only**: just the drone, swelling and opening with the in-breath. While heart rate is being measured at rest, only the still drone plays. All sound is synthesised in the browser.
+Optional, from the sound menu (or press **M**). **Duduk**: a low duduk drone with one short played note marking the start of each phase: F as you breathe in (with the player's own small slide up into it), E for a hold, C with its natural fading release as you breathe out, and a soft low D for the rest. On a cyclic sigh the sip goes one step higher. **Duduk drone only**: just the drone, swelling with the in-breath. While heart rate is being measured at rest, only the still drone plays.
+
+The sounds are cut from two CC0 (public domain) recordings on Freesound: [Duduk Armenian Sample Sound](https://freesound.org/s/352572/) by ethnictune and [jasmine](https://freesound.org/s/112774/) by rivv3t (bass duduk). The drone is a seamless loop made from the bass duduk's held notes. About 350 KB in all, cached for offline use.
 
 ## Heart rate
 
