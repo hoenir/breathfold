@@ -379,7 +379,9 @@
       room.buffer = ir; wet.gain.value = 0.4;
       bus.connect(master); bus.connect(room).connect(wet).connect(master);
 
-      const voice = (f, vib) => {
+      // a round, nearly pure tone for the octave below the drone
+      const subWave = ac.createPeriodicWave(new Float32Array(4), Float32Array.from([0, 1, 0.18, 0.05]));
+      const voice = (f, vib, sub) => {
         const osc = ac.createOscillator(); osc.setPeriodicWave(wave); osc.frequency.value = f;
         const lfo = ac.createOscillator(); lfo.frequency.value = vib ? 4.7 : 0.11;     // vibrato, or a slow drift
         const depth = ac.createGain(); depth.gain.value = vib ? 0 : 0.35;
@@ -392,10 +394,16 @@
         const tone = ac.createBiquadFilter(); tone.type = 'lowpass'; tone.Q.value = 0.5; tone.frequency.value = 600;
         const env = ac.createGain(); env.gain.value = 0;
         n.connect(nf).connect(ng).connect(nasal); osc.connect(nasal); nasal.connect(soft).connect(tone).connect(env).connect(bus);
+        if (sub) {                                   // body: an octave lower, drifting with the drone
+          const low = ac.createOscillator(); low.setPeriodicWave(subWave); low.frequency.value = f / 2;
+          const half = ac.createGain(); half.gain.value = 0.5; depth.connect(half).connect(low.frequency);
+          const lg = ac.createGain(); lg.gain.value = sub;
+          low.connect(lg).connect(tone); low.start();
+        }
         osc.start(); lfo.start(); n.start(0, Math.random() * 2);
         return { osc, depth, tone, env };
       };
-      drone = voice(D3, false);
+      drone = voice(D3, false, 0.55);
       lead = voice(A3, true);
     }
 
