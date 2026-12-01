@@ -353,8 +353,7 @@
   }
 
   // ---- sound: a recorded duduk. A low drone (cut from a bass duduk's held notes and looped) runs
-  // underneath, and each phase is marked by one short played note: in F (with the player's own little
-  // slide up into it), hold E, out C (with its natural fading release), rest a soft low D.
+  // underneath, and each phase is marked by one short played note: in a plain held F, hold E, out C (with its natural fading release), rest a soft low D.
   // Recordings: Freesound 352572 (ethnictune) and 112774 (rivv3t), both CC0.
   const sound = (() => {
     const FILES = ['drone', 'in', 'hold', 'out', 'rest'];
@@ -400,7 +399,7 @@
       to(master.gain, s === 'silent' ? 0 : 0.9, t, s === 'silent' ? 0.3 : 0.8);
       if (s !== 'breathe') {                     // no pacing: notes stop, the drone stays still and low
         notes.forEach(n => to(n.gain, 0, t, 0.3));
-        to(dGain.gain, 0.42, t, 0.8); to(dTone.frequency, 1200, t, 0.8);
+        to(dGain.gain, 0.22, t, 0.8); to(dTone.frequency, 1200, t, 0.8);
       }
       lastIdx = -1;
     }
@@ -422,7 +421,7 @@
     function phase(key, left, soft, sip) {
       const t = now(), only = kind === 'drone';
       // the drone leans in a little with the in-breath; on its own it swells more, as the only cue
-      const dl = only ? { in: 0.66, hi: 0.6, out: 0.4, ho: 0.38 } : { in: 0.46, hi: 0.45, out: 0.42, ho: 0.4 };
+      const dl = only ? { in: 0.4, hi: 0.36, out: 0.24, ho: 0.22 } : { in: 0.25, hi: 0.24, out: 0.22, ho: 0.21 };
       const db = only ? { in: 2600, hi: 2200, out: 900, ho: 800 } : { in: 1600, hi: 1500, out: 1200, ho: 1100 };
       to(dGain.gain, dl[key], t, left * 0.35);
       to(dTone.frequency, db[key], t, left * 0.35);
