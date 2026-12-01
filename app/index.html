@@ -353,7 +353,7 @@
   }
 
   // ---- sound: a recorded duduk. A low drone (cut from a bass duduk's held notes and looped) runs
-  // underneath, and each phase is marked by one short played note: in a plain held F, hold E, out C (with its natural fading release), rest a soft low D.
+  // underneath, and each phase is marked by one short played note: in a plain held D (an octave above the drone), hold E, out C (with its natural fading release), rest a low F on the bass duduk.
   // Recordings: Freesound 352572 (ethnictune) and 112774 (rivv3t), both CC0.
   const sound = (() => {
     const FILES = ['drone', 'in', 'hold', 'out', 'rest'];
@@ -430,7 +430,7 @@
       if (key === 'in') play('in', lv, left);
       else if (key === 'hi') sip ? play('in', lv * 0.9, left, 1.1225) : play('hold', lv * 0.8, left);   // a sigh's sip: one step higher
       else if (key === 'out') play('out', lv, left);
-      else play('rest', lv * 0.9, left);
+      else play('rest', lv, left);
     }
 
     return {

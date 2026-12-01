@@ -6,7 +6,7 @@ Live app: https://sandervandecruys.be/breathfold/
 
 ## Sound
 
-Optional, from the sound menu (or press **M**). **Duduk**: a low duduk drone with one short played note marking the start of each phase: a plain held F as you breathe in, E for a hold, C with its natural fading release as you breathe out, and a soft low D for the rest. On a cyclic sigh the sip goes one step higher. **Duduk drone only**: just the drone, swelling with the in-breath. While heart rate is being measured at rest, only the still drone plays.
+Optional, from the sound menu (or press **M**). **Duduk**: a low duduk drone with one short played note marking the start of each phase: a plain held D as you breathe in (an octave above the drone), E for a hold, C with its natural fading release as you breathe out, and a low F on the bass duduk for the rest. On a cyclic sigh the sip goes one step higher. **Duduk drone only**: just the drone, swelling with the in-breath. While heart rate is being measured at rest, only the still drone plays.
 
 The sounds are cut from two CC0 (public domain) recordings on Freesound: [Duduk Armenian Sample Sound](https://freesound.org/s/352572/) by ethnictune and [jasmine](https://freesound.org/s/112774/) by rivv3t (bass duduk). The drone is a seamless loop made from the bass duduk's held notes. About 350 KB in all, cached for offline use.
 
