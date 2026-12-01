@@ -362,8 +362,8 @@
 
     function build() {
       ac = new (window.AudioContext || window.webkitAudioContext)();
-      // a reed's spectrum: a strong fundamental, odd partials a little louder than even ones
-      const amps = [0, 1, 0.55, 0.7, 0.35, 0.42, 0.2, 0.22, 0.1, 0.11, 0.05, 0.05, 0.03, 0.02];
+      // a warm reed: a strong fundamental and a smooth, quick roll-off (no odd-partial buzz)
+      const amps = [0, 1, 0.42, 0.26, 0.14, 0.08, 0.045, 0.025, 0.012, 0.006];
       const wave = ac.createPeriodicWave(new Float32Array(amps.length), Float32Array.from(amps));
       const noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
       const nd = noise.getChannelData(0);
@@ -385,12 +385,13 @@
         const depth = ac.createGain(); depth.gain.value = vib ? 0 : 0.35;
         lfo.connect(depth).connect(osc.frequency);
         const n = ac.createBufferSource(); n.buffer = noise; n.loop = true;            // air through the reed
-        const nf = ac.createBiquadFilter(); nf.type = 'bandpass'; nf.frequency.value = 1700; nf.Q.value = 0.8;
-        const ng = ac.createGain(); ng.gain.value = 0.045;
-        const nasal = ac.createBiquadFilter(); nasal.type = 'peaking'; nasal.frequency.value = 620; nasal.Q.value = 1.1; nasal.gain.value = 5;
-        const tone = ac.createBiquadFilter(); tone.type = 'lowpass'; tone.Q.value = 0.5; tone.frequency.value = 800;
+        const nf = ac.createBiquadFilter(); nf.type = 'bandpass'; nf.frequency.value = 1100; nf.Q.value = 0.7;
+        const ng = ac.createGain(); ng.gain.value = 0.03;
+        const nasal = ac.createBiquadFilter(); nasal.type = 'peaking'; nasal.frequency.value = 480; nasal.Q.value = 0.8; nasal.gain.value = 2.5;
+        const soft = ac.createBiquadFilter(); soft.type = 'lowpass'; soft.frequency.value = 1600; soft.Q.value = 0.5;   // a second slope takes off any edge
+        const tone = ac.createBiquadFilter(); tone.type = 'lowpass'; tone.Q.value = 0.5; tone.frequency.value = 600;
         const env = ac.createGain(); env.gain.value = 0;
-        n.connect(nf).connect(ng).connect(nasal); osc.connect(nasal); nasal.connect(tone).connect(env).connect(bus);
+        n.connect(nf).connect(ng).connect(nasal); osc.connect(nasal); nasal.connect(soft).connect(tone).connect(env).connect(bus);
         osc.start(); lfo.start(); n.start(0, Math.random() * 2);
         return { osc, depth, tone, env };
       };
@@ -406,10 +407,10 @@
       if (s === state) return;
       state = s;
       const t = now();
-      to(master.gain, s === 'silent' ? 0 : 0.24, t, s === 'silent' ? 0.25 : 0.8);
+      to(master.gain, s === 'silent' ? 0 : 0.3, t, s === 'silent' ? 0.25 : 0.8);
       if (s !== 'breathe') {                       // no pacing: the reed rests, the drone stays still and low
         to(lead.env.gain, 0, t, 0.4);
-        to(drone.env.gain, 0.36, t, 0.8); to(drone.tone.frequency, 750, t, 0.8);
+        to(drone.env.gain, 0.36, t, 0.8); to(drone.tone.frequency, 560, t, 0.8);
       }
       lastIdx = -1;
     }
@@ -418,7 +419,7 @@
     function phase(key, left, soft, sip) {
       const t = now(), peak = soft ? 0.32 : 0.5, only = kind === 'drone';
       const dl = only ? { in: 0.72, hi: 0.66, out: 0.42, ho: 0.42 } : { in: 0.5, hi: 0.48, out: 0.42, ho: 0.42 };
-      const db = only ? { in: 1700, hi: 1500, out: 650, ho: 650 } : { in: 1200, hi: 1100, out: 750, ho: 750 };
+      const db = only ? { in: 1100, hi: 1000, out: 500, ho: 500 } : { in: 800, hi: 760, out: 560, ho: 560 };
       to(drone.env.gain, dl[key], t, left * 0.35);
       to(drone.tone.frequency, db[key], t, left * 0.35);
       const f = lead.osc.frequency, g = lead.env.gain;
@@ -428,7 +429,7 @@
         if (g.value < 0.03) { f.setValueAtTime(G3, t); f.setTargetAtTime(A3, t + 0.15, 0.06); }   // a small slide up into the note
         else f.setTargetAtTime(A3, t, 0.08);
         to(g, peak, t, left * 0.3);
-        to(lead.tone.frequency, 1900, t, left * 0.35);
+        to(lead.tone.frequency, 1150, t, left * 0.35);
         to(lead.depth.gain, 0, t, 0.1); lead.depth.gain.setTargetAtTime(A3 * 0.004, t + left * 0.5, 0.8);   // vibrato blooms late
       } else if (key === 'hi') {
         if (sip) { to(f, C4, t, 0.07); to(g, peak * 1.05, t, 0.3); }        // the sigh's second sip goes one step higher
@@ -439,7 +440,7 @@
         f.setTargetAtTime(F3, t + left * 0.3, 0.07);
         f.setTargetAtTime(D3, t + left * 0.62, 0.09);                           // home, into the drone
         to(g, peak * 0.85, t, 0.3); g.setTargetAtTime(0, t + left * 0.42, left * 0.17);
-        to(lead.tone.frequency, 700, t, left * 0.4);
+        to(lead.tone.frequency, 550, t, left * 0.4);
         to(lead.depth.gain, 0, t + left * 0.5, left * 0.2);
       } else {
         to(g, 0, t, 0.3);
