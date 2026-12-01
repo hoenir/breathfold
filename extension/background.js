@@ -33,7 +33,7 @@ const report = (id, what) => {
 
 chrome.notifications.onClicked.addListener(id => {
   chrome.notifications.clear(id);
-  if (id === 'reconnect') return ensureMonitor(true);
+  if (id === 'reconnect' || id === 'baseline') return ensureMonitor(true);
   report(id, 'opened');
   openApp();
 });

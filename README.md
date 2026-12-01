@@ -50,7 +50,7 @@ Open http://localhost:8765. Add `?demo=air` to simulate a bpm-only band.
 
 `extension/` watches your heart rate in the background while you use the computer, even when Breathfold itself is closed. It stays quiet until something drifts, then suggests a session.
 
-- **Baseline**: the first 5 minutes of heart-rate data after Chrome starts, and again the first time you're at the computer each new day (days start at 4 am; Chrome's idle detection means a computer left on overnight doesn't take one while you're away). Or press *New baseline from now*.
+- **Baseline**: 5 minutes of heart rate, taken when Chrome starts, the first time you're at the computer each new day (days start at 4 am), when you come back after 5+ minutes away (no keyboard or mouse use, or the screen locked), and when the last one is 2 hours old. The 2-hour renewal waits while your heart rate is over the alert line, so it can't hide a rise. A notification says when one starts, so you can sit back for those 5 minutes, and another gives the result. Or press *New baseline from now*. The history keeps every baseline; the day chart steps from one to the next.
 - **Alerts**: a notification when the 2-minute average heart rate is 10 bpm or more above baseline, or when 3-minute variability falls below 60% of baseline. Both limits are adjustable. At most one suggestion every 30 minutes; *Not now* silences it for an hour. Clicking opens Breathfold in Settle heart rate.
 - **Variability**: RMSSD with sensors that send beat intervals. With a bpm-only band like the Fitbit Air, it is how much heart rate moves around its own 30-second average, a rough stand-in for HRV.
 - The live bpm shows on the toolbar icon. No notifications while you're away or the screen is locked.

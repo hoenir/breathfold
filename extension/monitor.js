@@ -1,5 +1,5 @@
-// Breathfold Monitor: holds the heart-rate band, learns a baseline from the first 5 minutes after Chrome starts
-// and again at the first use of every new day, then suggests a Breathfold session when heart rate rises or
+// Breathfold Monitor: holds the heart-rate band, learns a 5-minute baseline when Chrome starts, at the first use
+// of every new day, when you come back after 5+ minutes away and when the last one is 2 hours old, then suggests a Breathfold session when heart rate rises or
 // variability drops past the chosen limits. Every day is kept per minute for the history below.
 const $ = id => document.getElementById(id);
 const BASE_MS = 5 * 60 * 1000;       // baseline length
@@ -8,6 +8,9 @@ const VAR_WIN = 3 * 60 * 1000;       // "now" variability: the last 3 minutes
 const KEEP = 20 * 60 * 1000;
 const COOLDOWN = 30 * 60 * 1000;     // at most one suggestion per half hour
 const PAUSE = 2 * 60 * 60 * 1000;
+const AWAY_MS = 5 * 60 * 1000;       // back after this long away: a new baseline
+const REFRESH_MS = 2 * 60 * 60 * 1000;   // a baseline this old is renewed
+const IDLE_S = 120;                  // Chrome calls you idle after this long without input
 const DAY_START_H = 4;               // a day runs from 4 am, so a late evening still belongs to that day
 const KEEP_DAYS = 180;
 
@@ -23,6 +26,7 @@ let device = null, connected = false, attaching = false, stopped = false, lastEv
 let today = null;                    // this day's record: { day, bases: [], alerts: [], min: [[minute, bpm, n]], vars: [[minute, v]] }
 let curMin = null;                   // the minute being collected: { k, sum, n }
 let userActive = true;
+let awaySince = null;                // when you left the computer (idle or locked), while away
 
 const mean = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : null;
 const sd = a => { const m = mean(a); return a.length > 1 ? Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1)) : null; };
@@ -207,24 +211,56 @@ async function flushMinute() {
 
 // ---- baseline and comparison
 async function startBaseline(reason = 'manual') {
+  chrome.notifications.clear('baseline');
   baseline = { start: Date.now(), done: false, day: dayKey(Date.now()), reason };
   await store.set({ baseline });
   render();
 }
 
-// a new day starts a new baseline the first time you're actually at the computer
-async function checkNewDay() {
-  if (!baseline || baseline.day === dayKey(Date.now())) return;
-  if (!userActive) return;
-  await startBaseline('new day');
+// a new baseline the first time you're at the computer on a new day, and when the last one is 2 hours old.
+// The 2-hour renewal waits while heart rate is over the alert line: a baseline taken then would hide it.
+let starting = false;
+async function checkBaseline(cur) {
+  if (!baseline || !userActive || starting) return;
+  starting = true;
+  try {
+    if (baseline.day !== dayKey(Date.now())) await startBaseline('new day');
+    else if (baseline.done && Date.now() - baseline.end >= REFRESH_MS && !(cur?.hrHigh || cur?.varLow)) await startBaseline('refresh');
+  } finally { starting = false; }
+}
+
+// back at the computer after 5+ minutes away: a new baseline. Sitting still through a baseline also reads as
+// idle, so time away counts only if it began after the last baseline was finished.
+async function onIdleState(st) {
+  const now = Date.now();
+  if (st !== 'active') {
+    if (awaySince == null) awaySince = st === 'idle' ? now - IDLE_S * 1000 : now;
+    userActive = false;
+    return;
+  }
+  userActive = true;
+  const away = awaySince; awaySince = null;
+  if (away != null && now - away >= AWAY_MS && baseline?.done && baseline.end <= away && baseline.day === dayKey(now)) await startBaseline('back');
+  else checkBaseline();
+}
+
+// a small heads-up when a baseline starts collecting, and when it is set
+const BASE_WHY = { 'chrome start': 'Chrome just started', 'new day': 'a new day', back: 'you\'re back at the computer', refresh: 'the last one is 2 hours old', first: 'there is none yet' };
+function baselineNotice(done) {
+  const why = BASE_WHY[baseline.reason];
+  chrome.notifications.create('baseline', done
+    ? { type: 'basic', iconUrl: 'icon-128.png', title: 'Baseline set', message: `${Math.round(baseline.hr)} bpm. Carry on as you were.`, silent: true, priority: -1 }
+    : { type: 'basic', iconUrl: 'icon-128.png', title: 'Measuring a new baseline', message: `${why ? why[0].toUpperCase() + why.slice(1) + ', so ' : ''}the next 5 minutes set your resting level. Sit back and breathe easy.`, silent: true });
+  if (done) setTimeout(() => chrome.notifications.clear('baseline'), 15000);
 }
 
 async function evaluate() {
   const now = Date.now();
   if (!baseline) return startBaseline('first');
-  await checkNewDay();
+  await checkBaseline(baseline.done ? current() : null);
   if (!baseline.done) {
     const pts = samples.filter(p => p.t >= baseline.start);
+    if (pts.length && !baseline.told && baseline.reason !== 'manual') { baseline.told = true; store.set({ baseline }); baselineNotice(false); }
     if (!pts.length || now - Math.max(baseline.start, pts[0].t) < BASE_MS) return render();
     if (!covered(pts, BASE_MS)) { baseline.start = now; return render(); }   // too many gaps: start over
     const kind = pts.filter(p => p.rr.length).length > pts.length * 0.8 ? 'rmssd' : 'stv';
@@ -233,6 +269,7 @@ async function evaluate() {
     const rec = await ensureToday();
     rec.bases.push({ start: baseline.start, end: now, hr: +baseline.hr.toFixed(1), v: baseline.v == null ? null : +baseline.v.toFixed(2), kind, reason: baseline.reason });
     await saveDay(rec);
+    if (baseline.told) baselineNotice(true);
     renderHistory();
     return render();
   }
@@ -302,8 +339,8 @@ function render(cur) {
   $('l-hr').innerHTML = b ? `≥ ${f(b.hr + settings.hrDelta, 'bpm')}` : '—';
   $('l-var').innerHTML = b?.v ? `≤ ${f(b.v * settings.varPct / 100, unit, 1)}` : '—';
   $('base-note').textContent = b
-    ? `Baseline from ${clock(b.start)} to ${clock(b.end)}${b.reason === 'new day' ? ', your first 5 minutes at the computer today' : b.reason === 'manual' ? ', taken when you asked' : ', the first 5 minutes after Chrome started'}.`
-    : 'A baseline is taken from the first 5 minutes of data after Chrome starts, and again at your first use of each new day.';
+    ? `Baseline from ${clock(b.start)} to ${clock(b.end)}, ${{ 'new day': 'your first 5 minutes at the computer today', manual: 'taken when you asked', back: 'after you came back to the computer', refresh: 'renewed after 2 hours' }[b.reason] || 'the first 5 minutes after Chrome started'}. A new one is taken when you come back after 5+ minutes away, or after 2 hours.`
+    : 'A baseline is taken over 5 minutes when Chrome starts, each new day, when you come back after 5+ minutes away, and every 2 hours.';
   $('var-note').textContent = b?.kind === 'rmssd'
     ? 'Your sensor sends beat-to-beat intervals, so variability is standard short-term HRV (RMSSD).'
     : 'With a heart-rate-only band such as the Fitbit Air, true HRV isn\'t available. Variability here is how much your heart rate moves around its own 30-second average, which mostly reflects the breath-to-breath swing. It is a rough stand-in, so compare it only with itself.';
@@ -376,9 +413,11 @@ $('test').addEventListener('click', () => chrome.notifications.create('suggest-t
   // a fresh Chrome start (or none yet) means a fresh baseline; a reload of this tab keeps the current one
   if (!running || !s.baseline) await startBaseline(running ? 'first' : 'chrome start'); else baseline = s.baseline;
   // are you at the computer? (no new-day baseline and no notifications while away or locked)
-  chrome.idle.setDetectionInterval(120);
-  chrome.idle.onStateChanged.addListener(st => { userActive = st === 'active'; if (userActive) checkNewDay(); });
-  userActive = (await chrome.idle.queryState(120)) === 'active';
+  chrome.idle.setDetectionInterval(IDLE_S);
+  chrome.idle.onStateChanged.addListener(onIdleState);
+  const st0 = await chrome.idle.queryState(IDLE_S);
+  userActive = st0 === 'active';
+  if (!userActive) awaySince = Date.now() - IDLE_S * 1000;
   // the background worker reports what happened to a suggestion
   chrome.runtime.onMessage.addListener(async msg => {
     if (!msg?.alert) return;
@@ -391,7 +430,7 @@ $('test').addEventListener('click', () => chrome.notifications.create('suggest-t
   else autoReconnect();
   render();
   initHistory();
-  setInterval(() => { checkNewDay(); render(baseline?.done && connected ? current() : null); }, 15000);
+  setInterval(() => { const cur = baseline?.done && connected ? current() : null; checkBaseline(cur); render(cur); }, 15000);
 })();
 
 // ---- history dashboard: daily baselines over time, and any single day minute by minute
@@ -414,12 +453,17 @@ async function initHistory() {
   renderHistory();
 }
 
+// the baseline that applied at minute k: the latest one finished by then (the day's first, before any)
+function baseAt(rec, k) {
+  let b = rec.bases[0] || null;
+  for (const x of rec.bases) if (x.end <= k * 60000) b = x;
+  return b;
+}
 function daySummary(rec) {
-  const base = rec.bases[0] || null;     // the day's first baseline is its reference
-  const lim = base ? base.hr + settings.hrDelta : null;
+  const base = rec.bases[0] || null;     // the day's first baseline is its reference in the trend
   return {
     day: rec.day, base, med: median(rec.min.map(m => m[1])), mins: rec.min.length,
-    over: lim == null ? null : rec.min.filter(m => m[1] >= lim).length,
+    over: base == null ? null : rec.min.filter(m => m[1] >= baseAt(rec, m[0]).hr + settings.hrDelta).length,
     alerts: rec.alerts.length, opened: rec.alerts.filter(a => a.opened).length,
   };
 }
@@ -489,15 +533,20 @@ function dayDetailSVG(rec) {
   const W = 600, H = 170, pl = 30, pr = 8, pt = 14, pb = 20;
   const base = rec.bases[0];
   const t0 = rec.min[0][0], t1 = Math.max(rec.min[rec.min.length - 1][0], t0 + 30);
-  const vals = rec.min.map(m => m[1]).concat(base ? [base.hr, base.hr + settings.hrDelta] : []);
+  const vals = rec.min.map(m => m[1]).concat(rec.bases.flatMap(b => [b.hr, b.hr + settings.hrDelta]));
   const lo = Math.floor(Math.min(...vals) - 3), hi = Math.ceil(Math.max(...vals) + 3);
   const X = k => pl + (k - t0) / (t1 - t0) * (W - pl - pr), Y = v => pt + (1 - (v - lo) / (hi - lo)) * (H - pt - pb);
   let d = '', prev = null;
   for (const [k, v] of rec.min) { d += `${prev != null && k - prev <= 3 ? 'L' : 'M'}${X(k).toFixed(1)},${Y(v).toFixed(1)}`; prev = k; }   // gaps stay gaps
-  const ref = base ? `
-    <line x1="${pl}" x2="${W - pr}" y1="${Y(base.hr)}" y2="${Y(base.hr)}" stroke="rgba(159,212,196,0.5)" stroke-dasharray="2 4"/>
-    <line x1="${pl}" x2="${W - pr}" y1="${Y(base.hr + settings.hrDelta)}" y2="${Y(base.hr + settings.hrDelta)}" stroke="rgba(232,160,143,0.45)" stroke-dasharray="5 4"/>
-    ${svgText(W - pr, Y(base.hr) - 4, 'end', 'baseline', 'rgba(159,212,196,0.7)')}${svgText(W - pr, Y(base.hr + settings.hrDelta) - 4, 'end', 'alert', 'rgba(232,160,143,0.7)')}` : '';
+  // each baseline holds from the moment it was set until the next one (the first also covers the time before it)
+  const clampX = k => Math.min(W - pr, Math.max(pl, X(k)));
+  const steps = (off, stroke, dash) => rec.bases.map((b, i) => {
+    const a = i ? clampX(b.end / 60000) : pl, z = i < rec.bases.length - 1 ? clampX(rec.bases[i + 1].end / 60000) : W - pr;
+    return z > a ? `<line x1="${a.toFixed(1)}" x2="${z.toFixed(1)}" y1="${Y(b.hr + off)}" y2="${Y(b.hr + off)}" stroke="${stroke}" stroke-dasharray="${dash}"/>` : '';
+  }).join('');
+  const last = rec.bases[rec.bases.length - 1];
+  const ref = base ? `${steps(0, 'rgba(159,212,196,0.5)', '2 4')}${steps(settings.hrDelta, 'rgba(232,160,143,0.45)', '5 4')}
+    ${svgText(W - pr, Y(last.hr) - 4, 'end', 'baseline', 'rgba(159,212,196,0.7)')}${svgText(W - pr, Y(last.hr + settings.hrDelta) - 4, 'end', 'alert', 'rgba(232,160,143,0.7)')}` : '';
   const marks = rec.alerts.map(a => {
     const x = X(a.t / 60000);
     return `<path d="M${(x - 4).toFixed(1)},${pt - 10} L${(x + 4).toFixed(1)},${pt - 10} L${x.toFixed(1)},${pt - 3} Z" fill="${a.opened ? '#e8a08f' : 'none'}" stroke="#e8a08f"><title>${clock(a.t)} · ${a.why}</title></path>`;
@@ -514,10 +563,10 @@ function dayDetailSVG(rec) {
 function downloadCSV() {
   const rows = [['day', 'time', 'heart_rate', 'readings', 'baseline_hr', 'baseline_variability', 'variability_5min', 'suggestion']];
   for (const day of inRange()) {
-    const rec = histCache.get(day), base = rec.bases[0];
+    const rec = histCache.get(day);
     const vars = new Map(rec.vars), alerts = new Map(rec.alerts.map(a => [Math.floor(a.t / 60000), a]));
     for (const [k, bpm, n] of rec.min) {
-      const t = new Date(k * 60000), a = alerts.get(k);
+      const t = new Date(k * 60000), a = alerts.get(k), base = baseAt(rec, k);
       rows.push([day, t.toTimeString().slice(0, 5), bpm, n, base?.hr ?? '', base?.v ?? '', vars.get(k) ?? '',
         a ? `${a.type}${a.opened ? ' (opened)' : a.snoozed ? ' (not now)' : ''}` : '']);
     }
