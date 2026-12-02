@@ -69,14 +69,28 @@
   tbody tr:hover td { color: var(--moon); background: rgba(228,236,230,0.03); }
   tbody tr.sel td { color: var(--glow); }
   .daytitle { color: var(--dim); letter-spacing: 0.08em; }
+  .top { display: flex; align-items: flex-start; gap: 16px; }
+  .top > div { flex: 1; }
+  #breathe { margin-top: 8px; padding: 9px 18px; font-size: 0.9rem; }
+  #guide { position: fixed; inset: 0; z-index: 10; background: var(--night); }
+  #guide iframe { width: 100%; height: 100%; border: 0; display: block; }
+  #guide-close {
+    position: absolute; top: 14px; right: 14px; z-index: 1; background: rgba(10, 22, 25, 0.6);
+    backdrop-filter: blur(6px); opacity: 0.55; transition: opacity 0.3s;
+  }
+  #guide-close:hover, #guide-close:focus-visible { opacity: 1; }
+  body.guiding { overflow: hidden; }
   @media (max-width: 520px) { .grid { grid-template-columns: auto 1fr 1fr; } .grid .lim { display: none; } }
 </style>
 </head>
 <body>
 <main>
-  <div>
-    <h1>Breathfold Monitor</h1>
-    <div class="sub">Keep this tab open (it's pinned). It holds the band and stays quiet until your heart rate drifts from your baseline.</div>
+  <div class="top">
+    <div>
+      <h1>Breathfold Monitor</h1>
+      <div class="sub">Keep this tab open (it's pinned). It holds the band and stays quiet until your heart rate drifts from your baseline.</div>
+    </div>
+    <button id="breathe" class="primary" type="button" title="Open the breathing guide here, using this band">Breathe</button>
   </div>
 
   <section class="card">
@@ -131,6 +145,9 @@
     <ul class="log" id="log"></ul>
   </section>
 </main>
+<div id="guide" hidden>
+  <button id="guide-close" type="button" title="Back to the monitor (Esc)">Close ✕</button>
+</div>
 <script src="monitor.js"></script>
 </body>
 </html>

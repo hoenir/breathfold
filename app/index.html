@@ -671,7 +671,7 @@
   function updateHrStatus(msg) {
     const el = $('hrstatus');
     if (msg) { el.textContent = msg; return; }
-    if (!hr.connected) { el.textContent = hr.device ? 'Disconnected' : mode() === 'pattern' ? 'Fitbit Air, chest strap or watch' : 'Connect heart rate to begin'; return; }
+    if (!hr.connected) { el.textContent = hr.viaMonitor ? 'Band not connected: connect it in the Monitor behind this' : hr.device ? 'Disconnected' : mode() === 'pattern' ? 'Fitbit Air, chest strap or watch' : 'Connect heart rate to begin'; return; }
     const name = hr.device?.name || 'Sensor';
     el.textContent = hr.bpm == null ? `${name} · waiting for data`
       : hr.hasRR ? `${name} · beat intervals ✓ (${hr.rrPackets}/${hr.packets} packets)`
@@ -761,6 +761,32 @@
     updateHrStatus('Heart rate needs Chrome or Edge on Android, Windows or Mac');
   }
   $('connect').addEventListener('click', connect);
+
+  // ---- inside the Breathfold Monitor extension (?embed=monitor): the Monitor holds the band and passes each
+  // heart-rate packet in as it arrives, so the guide uses the same tracked heart rate without a second connection
+  const embedded = new URLSearchParams(location.search).get('embed') === 'monitor' && parent !== window;
+  if (embedded) {
+    const btn = $('connect');
+    btn.disabled = true; btn.textContent = 'Band via Monitor'; hr.viaMonitor = true;
+    const band = (on, name) => {
+      if (on === hr.connected && hr.device?.name === name) return;
+      hr.connected = on; hr.device = { name: name || 'Band' };
+      btn.classList.toggle('on', on); $('pulse').hidden = !on;
+      updateHrStatus();
+      refreshMode();
+    };
+    addEventListener('message', e => {
+      if (e.source !== parent || !/^chrome-extension:\/\//.test(e.origin)) return;
+      const m = e.data;
+      if (m?.type === 'breathfold-band') band(!!m.connected, m.name);
+      else if (m?.type === 'breathfold-hr' && Array.isArray(m.bytes)) {
+        if (!hr.connected) band(true, m.name);
+        onHeartRate({ target: { value: new DataView(new Uint8Array(m.bytes).buffer) } });
+      }
+    });
+    updateHrStatus('Waiting for the Monitor…');
+    parent.postMessage({ type: 'breathfold-ready' }, '*');
+  }
 
   // ---- HRV: RMSSD over cleaned beat-to-beat intervals
   function rmssd(rrAll) {
@@ -1664,11 +1690,11 @@ void main(){
   wake(); document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
 
   // ---- installable app
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  if ('serviceWorker' in navigator && location.protocol !== 'file:' && !embedded) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
   let installPrompt = null;
-  addEventListener('beforeinstallprompt', e => { e.preventDefault(); installPrompt = e; $('install').hidden = false; });
+  addEventListener('beforeinstallprompt', e => { e.preventDefault(); if (!embedded) { installPrompt = e; $('install').hidden = false; } });
   addEventListener('appinstalled', () => { $('install').hidden = true; installPrompt = null; });
   $('install').addEventListener('click', async () => {
     if (!installPrompt) return;

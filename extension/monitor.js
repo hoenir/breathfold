@@ -77,6 +77,7 @@ function parse(dv) {
 }
 
 function onData(e) {
+  guideSend(e.target.value);
   const { bpm, rr } = parse(e.target.value);
   if (!(bpm > 0)) return;
   const t = Date.now();
@@ -109,6 +110,7 @@ async function attach() {
     }
   } finally { attaching = false; }
   connected = true;
+  guideBand();
   chrome.notifications.clear('reconnect');
   render();
 }
@@ -132,6 +134,7 @@ async function connect() {
 let retryTimer = null;
 function onDisconnect() {
   connected = false;
+  guideBand();
   render();
   clearTimeout(retryTimer);
   if (stopped) { status('Disconnected'); return; }
@@ -221,7 +224,7 @@ async function startBaseline(reason = 'manual') {
 // The 2-hour renewal waits while heart rate is over the alert line: a baseline taken then would hide it.
 let starting = false;
 async function checkBaseline(cur) {
-  if (!baseline || !userActive || starting) return;
+  if (!baseline || !userActive || starting || guideOpen) return;
   starting = true;
   try {
     if (baseline.day !== dayKey(Date.now())) await startBaseline('new day');
@@ -240,7 +243,8 @@ async function onIdleState(st) {
   }
   userActive = true;
   const away = awaySince; awaySince = null;
-  if (away != null && now - away >= AWAY_MS && baseline?.done && baseline.end <= away && baseline.day === dayKey(now)) await startBaseline('back');
+  if (guideOpen) guideSeen = now;          // sitting still with the breathing guide isn't being away
+  if (away != null && now - away >= AWAY_MS && guideSeen < away && baseline?.done && baseline.end <= away && baseline.day === dayKey(now)) await startBaseline('back');
   else checkBaseline();
 }
 
@@ -259,6 +263,7 @@ async function evaluate() {
   if (!baseline) return startBaseline('first');
   await checkBaseline(baseline.done ? current() : null);
   if (!baseline.done) {
+    if (guideOpen) return render();          // paused while breathing; it starts over when the guide closes
     const pts = samples.filter(p => p.t >= baseline.start);
     if (pts.length && !baseline.told && baseline.reason !== 'manual') { baseline.told = true; store.set({ baseline }); baselineNotice(false); }
     if (!pts.length || now - Math.max(baseline.start, pts[0].t) < BASE_MS) return render();
@@ -276,7 +281,7 @@ async function evaluate() {
   const cur = current();
   render(cur);
   const { snoozeUntil: snooze = 0 } = await store.get('snoozeUntil');
-  if (now < snooze || now - lastAlert < COOLDOWN || !userActive) return;   // no point notifying an empty desk
+  if (now < snooze || now - lastAlert < COOLDOWN || !userActive || guideOpen) return;   // no point notifying an empty desk, or someone already breathing
   if (!cur.hrHigh && !cur.varLow) return;
   lastAlert = now;
   const why = cur.hrHigh
@@ -383,6 +388,59 @@ function chart(cur) {
     ${ref}<path d="${path}" fill="none" stroke="#e8a08f" stroke-width="1.5" stroke-linejoin="round"/></svg>`;
 }
 
+// ---- the breathing guide, inside this tab: the live Breathfold web app in a frame (so it keeps every later
+// change), fed with this band's packets as they arrive. Closing it returns to the dashboard.
+const APP_URL = 'https://sandervandecruys.be/breathfold/';
+const APP_ORIGIN = new URL(APP_URL).origin;
+let guideOpen = false, guideSeen = 0, guideFrame = null, guideStart = 0;
+function openGuide(pattern) {
+  guideSeen = Date.now();
+  if (guideOpen) return;                   // already open: leave a running session alone
+  guideOpen = true; guideStart = Date.now();
+  chrome.notifications.clear('baseline');
+  const f = document.createElement('iframe');
+  f.src = APP_URL + '?embed=monitor' + (pattern ? '&pattern=' + encodeURIComponent(pattern) : '');
+  f.allow = 'fullscreen; screen-wake-lock; autoplay';
+  f.title = 'Breathfold breathing guide';
+  $('guide').prepend(f);
+  $('guide').hidden = false; document.body.classList.add('guiding');
+  guideFrame = f;
+  f.addEventListener('load', () => f.focus());
+}
+async function closeGuide() {
+  if (!guideOpen) return;
+  guideOpen = false; guideSeen = Date.now();
+  lastAlert = Math.max(lastAlert, Date.now());   // just breathed: no suggestion for the next half hour
+  guideFrame.remove(); guideFrame = null;
+  $('guide').hidden = true; document.body.classList.remove('guiding');
+  if (Date.now() - guideStart > 60000) {   // keep the time spent breathing in the day's record
+    const rec = await ensureToday();
+    (rec.guides ||= []).push([guideStart, Date.now()]);
+    await saveDay(rec); renderHistory();
+  }
+  // a baseline that was being measured is started over: one taken while breathing would be too low
+  if (baseline && !baseline.done) await startBaseline(baseline.reason);
+}
+const guidePost = msg => guideFrame?.contentWindow?.postMessage(msg, APP_ORIGIN);
+function guideSend(dv) {
+  if (guideFrame) guidePost({ type: 'breathfold-hr', name: device?.name, bytes: Array.from(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength)) });
+}
+const guideBand = () => guidePost({ type: 'breathfold-band', connected, name: device?.name });
+addEventListener('message', e => {
+  if (e.origin === APP_ORIGIN && guideFrame && e.source === guideFrame.contentWindow && e.data?.type === 'breathfold-ready') guideBand();
+});
+$('breathe').addEventListener('click', () => openGuide());
+$('guide-close').addEventListener('click', closeGuide);
+addEventListener('keydown', e => { if (e.key === 'Escape' && guideOpen) closeGuide(); });
+// a suggestion's notification asks for the guide through session storage (this tab may only just be opening)
+async function checkGuideRequest() {
+  const { guide } = await chrome.storage.session.get('guide');
+  if (!guide) return;
+  await chrome.storage.session.remove('guide');
+  if (Date.now() - guide.t < 60000) openGuide(guide.pattern);
+}
+chrome.storage.onChanged.addListener((ch, area) => { if (area === 'session' && ch.guide?.newValue) checkGuideRequest(); });
+
 // ---- controls
 for (const id of ['hrDelta', 'varPct']) {
   $(id).addEventListener('input', () => { settings[id] = +$(id).value; store.set({ settings }); render(baseline?.done ? current() : null); });
@@ -426,6 +484,7 @@ $('test').addEventListener('click', () => chrome.notifications.create('suggest-t
   });
   // don't let Chrome's memory saver put this tab to sleep
   chrome.tabs.getCurrent(tab => tab && chrome.tabs.update(tab.id, { autoDiscardable: false }));
+  checkGuideRequest();
   if (!navigator.bluetooth) { status('This Chrome has no Web Bluetooth'); $('connect').disabled = true; }
   else autoReconnect();
   render();
@@ -547,6 +606,10 @@ function dayDetailSVG(rec) {
   const last = rec.bases[rec.bases.length - 1];
   const ref = base ? `${steps(0, 'rgba(159,212,196,0.5)', '2 4')}${steps(settings.hrDelta, 'rgba(232,160,143,0.45)', '5 4')}
     ${svgText(W - pr, Y(last.hr) - 4, 'end', 'baseline', 'rgba(159,212,196,0.7)')}${svgText(W - pr, Y(last.hr + settings.hrDelta) - 4, 'end', 'alert', 'rgba(232,160,143,0.7)')}` : '';
+  const shade = (rec.guides || []).map(([a, z]) => {
+    const x0 = Math.max(pl, X(a / 60000)), x1 = Math.min(W - pr, X(z / 60000));
+    return x1 > x0 ? `<rect x="${x0.toFixed(1)}" y="${pt}" width="${(x1 - x0).toFixed(1)}" height="${H - pt - pb}" fill="rgba(159,212,196,0.08)"><title>Breathing ${clock(a)} to ${clock(z)}</title></rect>` : '';
+  }).join('');
   const marks = rec.alerts.map(a => {
     const x = X(a.t / 60000);
     return `<path d="M${(x - 4).toFixed(1)},${pt - 10} L${(x + 4).toFixed(1)},${pt - 10} L${x.toFixed(1)},${pt - 3} Z" fill="${a.opened ? '#e8a08f' : 'none'}" stroke="#e8a08f"><title>${clock(a.t)} · ${a.why}</title></path>`;
@@ -555,7 +618,7 @@ function dayDetailSVG(rec) {
   for (let h = Math.ceil(t0 / 60) * 60; h <= t1; h += (t1 - t0 > 360 ? 120 : 60)) hourTicks.push(svgText(X(h), H - 5, 'middle', clock(h * 60000)));
   return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Heart rate through the day">
     ${svgText(pl - 5, Y(hi) + 4, 'end', hi)}${svgText(pl - 5, Y(lo) + 4, 'end', lo)}
-    ${hourTicks.join('')}${ref}${marks}
+    ${shade}${hourTicks.join('')}${ref}${marks}
     <path d="${d}" fill="none" stroke="#e8a08f" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
 }
 

@@ -1,5 +1,5 @@
 // Offline shell: app files are cached on install; fonts are cached the first time they load.
-const CACHE = 'breathfold-v32';
+const CACHE = 'breathfold-v33';
 const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png',
   'sounds/duduk-drone.mp3', 'sounds/duduk-in.mp3', 'sounds/duduk-hold.mp3', 'sounds/duduk-out.mp3', 'sounds/duduk-rest.mp3'];
 

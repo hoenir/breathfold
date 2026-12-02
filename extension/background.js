@@ -1,7 +1,6 @@
 // Service workers have no Web Bluetooth, so the band lives in the monitor page (a pinned tab).
 // This worker only keeps that tab around and handles notification clicks.
 const MONITOR = chrome.runtime.getURL('monitor.html');
-const APP = 'https://sandervandecruys.be/breathfold/?pattern=adaptive';
 
 async function ensureMonitor(focus) {
   const [tab] = await chrome.tabs.query({ url: MONITOR });
@@ -17,12 +16,10 @@ chrome.runtime.onStartup.addListener(() => ensureMonitor(false));
 chrome.runtime.onInstalled.addListener(() => ensureMonitor(true));
 chrome.action.onClicked.addListener(() => ensureMonitor(true));
 
+// open the breathing guide over the monitor tab, in Settle heart rate (an open guide is left as it is)
 async function openApp() {
-  const [tab] = await chrome.tabs.query({ url: 'https://sandervandecruys.be/breathfold/*' });
-  if (tab) {                               // already open: just bring it forward, a reload would end a running session
-    await chrome.tabs.update(tab.id, { active: true });
-    await chrome.windows.update(tab.windowId, { focused: true });
-  } else chrome.tabs.create({ url: APP });
+  await chrome.storage.session.set({ guide: { t: Date.now(), pattern: 'adaptive' } });
+  await ensureMonitor(true);
 }
 
 // tell the monitor page what happened to a suggestion, for the day's history
