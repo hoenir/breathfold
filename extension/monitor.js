@@ -309,11 +309,15 @@ async function evaluate() {
   const why = cur.hrHigh
     ? `Heart rate ${Math.round(cur.hr)} bpm, ${Math.round(cur.hr - baseline.hr)} above your baseline of ${Math.round(baseline.hr)}.`
     : `Variability is down to ${Math.round(cur.v / baseline.v * 100)}% of your baseline.`;
-  chrome.notifications.create('suggest-' + now, {
+  // held on screen (Windows and macOS would otherwise slide it away after a few seconds), then taken down after
+  // 10 s; if it was missed, the Recover button in this tab is lit for the next half hour
+  const nid = 'suggest-' + now;
+  chrome.notifications.create(nid, {
     type: 'basic', iconUrl: 'icon-128.png', title: 'A few minutes to settle?',
     message: why + ' Breathfold can help bring it down.',
-    buttons: [{ title: 'Open Breathfold' }, { title: 'Not now (1 h)' }], priority: 1,
+    buttons: [{ title: 'Start recovery' }, { title: 'Not now (1 h)' }], priority: 2, requireInteraction: true,
   });
+  setTimeout(() => chrome.notifications.clear(nid), 10000);
   const rec = await ensureToday();
   rec.alerts.push({ t: now, type: cur.hrHigh ? 'hr' : 'var', hr: cur.hr == null ? null : +cur.hr.toFixed(1), v: cur.v == null ? null : +cur.v.toFixed(2), why });
   await saveDay(rec);
@@ -338,6 +342,12 @@ function render(cur) {
   const live = connected && samples.length && Date.now() - samples[samples.length - 1].t < 20000;
   const paused = Date.now() < pausedUntil;
   $('connect').textContent = connected ? 'Disconnect' : 'Connect band';
+  // Recover: lit while something is out of range, or for half an hour after a suggestion you haven't followed
+  const recent = today?.alerts.filter(a => Date.now() - a.t < COOLDOWN && !a.opened).slice(-1)[0];
+  const ready = connected && baseline?.done;
+  $('recover').disabled = !ready;
+  $('recover').title = ready ? 'Breathe with a fixed pattern until you are back in range for 2 minutes' : 'Needs the band connected and a baseline';
+  $('recover').classList.toggle('warn', !!ready && !!((cur && (cur.hrHigh || cur.varLow)) || recent));
   $('pause').hidden = !connected && !paused;
   $('pause').textContent = paused ? 'Resume now' : 'Release band for 2 h';
   if (!live) $('bpm').textContent = '--';
@@ -463,10 +473,9 @@ addEventListener('message', e => {
   else if (type === 'breathfold-recover-end' && recovery && !recovery.done) finishRecovery(true);
 });
 // Breathe: while something is out of range it starts a recovery; otherwise the guide opens as it was left
-$('breathe').addEventListener('click', () => {
-  const cur = baseline?.done && connected ? current() : null;
-  openGuide(null, cur && (cur.hrHigh || cur.varLow) ? { source: 'button' } : null);
-});
+// Breathe opens the guide as it was left; Recover starts a recovery (for a missed or ignored suggestion, too)
+$('breathe').addEventListener('click', () => openGuide());
+$('recover').addEventListener('click', () => openGuide(null, { source: 'button' }));
 
 // ---- recovery: a fixed breathing pattern until whatever went out of range (heart rate or variability) has been
 // back in range for 2 minutes. Each one is saved with its pattern, so patterns can be compared later.
@@ -495,6 +504,8 @@ function startRecovery({ source, alertT }) {
   // what to watch: what is out of range now, else what the suggestion was about, else heart rate
   const trigger = cur.hrHigh ? 'hr' : cur.varLow ? 'var' : alert?.type || recent?.type || 'hr';
   const { hr, v } = recNow();
+  const followed = alert || recent;
+  if (followed && !followed.opened) { followed.opened = true; saveDay(); }   // the suggestion counts as followed
   recovery = {
     start: now, source, alertT: alert?.t || recent?.t || null, trigger, pattern: [...settings.recoverPattern],
     base: trigger === 'hr' ? baseline.hr : baseline.v, baseHr: baseline.hr, baseVar: baseline.v, kind: baseline.kind,
@@ -572,9 +583,9 @@ $('pause').addEventListener('click', async () => {
 $('rebase').addEventListener('click', () => startBaseline('manual'));
 $('test').addEventListener('click', () => chrome.notifications.create('suggest-test', {
   type: 'basic', iconUrl: 'icon-128.png', title: 'A few minutes to settle?',
-  message: 'This is a test. Clicking it opens Breathfold in Settle heart rate.',
-  buttons: [{ title: 'Open Breathfold' }, { title: 'Not now (1 h)' }],
-}));
+  message: 'This is a test. Clicking it starts a recovery in this tab.',
+  buttons: [{ title: 'Start recovery' }, { title: 'Not now (1 h)' }], requireInteraction: true,
+}, () => setTimeout(() => chrome.notifications.clear('suggest-test'), 10000)));
 
 // ---- start
 (async () => {
