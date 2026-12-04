@@ -16,9 +16,10 @@ chrome.runtime.onStartup.addListener(() => ensureMonitor(false));
 chrome.runtime.onInstalled.addListener(() => ensureMonitor(true));
 chrome.action.onClicked.addListener(() => ensureMonitor(true));
 
-// open the breathing guide over the monitor tab, in Settle heart rate (an open guide is left as it is)
-async function openApp() {
-  await chrome.storage.session.set({ guide: { t: Date.now(), pattern: 'adaptive' } });
+// open the breathing guide over the monitor tab and start a recovery session straight away
+// (an open guide is left as it is)
+async function openApp(alertT) {
+  await chrome.storage.session.set({ guide: { t: Date.now(), recover: true, alertT: alertT || null } });
   await ensureMonitor(true);
 }
 
@@ -32,12 +33,12 @@ chrome.notifications.onClicked.addListener(id => {
   chrome.notifications.clear(id);
   if (id === 'reconnect' || id === 'baseline') return ensureMonitor(true);
   report(id, 'opened');
-  openApp();
+  openApp(+id.split('-')[1] || null);
 });
 chrome.notifications.onButtonClicked.addListener(async (id, i) => {
   chrome.notifications.clear(id);
   if (id === 'reconnect') return ensureMonitor(true);
-  if (i === 0) { report(id, 'opened'); return openApp(); }
+  if (i === 0) { report(id, 'opened'); return openApp(+id.split('-')[1] || null); }
   report(id, 'snoozed');
   await chrome.storage.local.set({ snoozeUntil: Date.now() + 60 * 60 * 1000 });   // "Not now": quiet for an hour
 });

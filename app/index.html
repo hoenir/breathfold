@@ -289,9 +289,12 @@
   });
 
   // Modes live in the pattern list: a fixed pattern, "Settle heart rate" (pacer follows heart rate) or "Just rest".
-  const MODES = { adaptive: 1, justrest: 1 };
+  const MODES = { adaptive: 1, justrest: 1, recover: 1 };
   const mode = () => MODES[$('pattern').value] ? $('pattern').value : 'pattern';
-  const BEGIN = { pattern: 'Begin session', adaptive: 'Begin settling', justrest: 'Begin resting' };
+  const BEGIN = { pattern: 'Begin session', adaptive: 'Begin settling', justrest: 'Begin resting', recover: 'Begin recovery' };
+  // Recover (only inside the Breathfold Monitor): a fixed pattern chosen in the Monitor, held until the value that
+  // went out of range (heart rate or variability) has been back in range for 2 minutes. The Monitor judges that.
+  let recoverPattern = [3, 0, 4, 3], recoverStatus = null, monitorBase = null;
 
   // research-backed patterns; values are inhale, hold, exhale, rest in seconds
   const PATTERNS = {
@@ -328,7 +331,10 @@
     return ['soft in', 'slowly out'];
   }
 
-  const phases = () => mode() === 'adaptive' ? (() => {
+  const phases = () => mode() === 'recover' ? [
+    { key: 'in', word: 'breathe in', d: recoverPattern[0] }, { key: 'hi', word: 'hold', d: recoverPattern[1] },
+    { key: 'out', word: 'breathe out', d: recoverPattern[2] }, { key: 'ho', word: 'rest', d: recoverPattern[3] },
+  ].filter(p => p.d > 0) : mode() === 'adaptive' ? (() => {
     const r = curR(), w = adaptWords();
     return [{ key: 'in', word: w[0], d: r.in }, { key: 'out', word: w[1], d: r.out }];
   })() : [
@@ -779,11 +785,35 @@
       if (e.source !== parent || !/^chrome-extension:\/\//.test(e.origin)) return;
       const m = e.data;
       if (m?.type === 'breathfold-band') band(!!m.connected, m.name);
+      else if (m?.type === 'breathfold-baseline') monitorBase = m.base || null;
+      else if (m?.type === 'breathfold-recover') {           // the Monitor starts a recovery: set it up and begin now
+        if (Array.isArray(m.pattern) && m.pattern.length === 4) recoverPattern = m.pattern.map(Number);
+        if (m.connected) band(true, m.name);
+        recoverStatus = { ...m.status, go: true };
+        $('results').hidden = true;
+        if (session) { session = null; }
+        if (!$('pattern').querySelector('option[value="recover"]')) addRecoverOption();
+        $('pattern').value = 'recover'; $('pattern').dispatchEvent(new Event('change'));
+        beginSession();
+      } else if (m?.type === 'breathfold-recover-status') {
+        recoverStatus = { ...recoverStatus, ...m.status };
+        if (session?.kind === 'recover' && !$('autonote').hidden) $('autonote').textContent = recoverText();
+      } else if (m?.type === 'breathfold-recover-done' && session?.kind === 'recover') {
+        recoverStatus = { ...recoverStatus, ...m.status };
+        session.recover = recoverStatus;
+        session.marks.breathe[1] = session.clock; nextStage();
+      }
       else if (m?.type === 'breathfold-hr' && Array.isArray(m.bytes)) {
         if (!hr.connected) band(true, m.name);
         onHeartRate({ target: { value: new DataView(new Uint8Array(m.bytes).buffer) } });
       }
     });
+    // Recover is offered only here, in the Monitor
+    function addRecoverOption() {
+      const o = document.createElement('option'); o.value = 'recover'; o.textContent = 'Recover · until back in range';
+      $('pattern').querySelector('optgroup').append(o);
+    }
+    addRecoverOption();
     updateHrStatus('Waiting for the Monitor…');
     parent.postMessage({ type: 'breathfold-ready' }, '*');
   }
@@ -1026,6 +1056,11 @@ void main(){
     } else if (m === 'justrest') {
       if (!hr.connected) return;
       stages.push({ key: 'rest', dur: len });
+    } else if (m === 'recover') {
+      if (!hr.connected || !embedded) return;
+      if (!recoverStatus?.go) { parent.postMessage({ type: 'breathfold-recover-begin' }, '*'); return; }   // the Monitor replies and starts it
+      recoverStatus.go = false;
+      stages.push({ key: 'breathe', dur: 0 });                     // no set length: it ends when the Monitor says so
     } else {
       const measure = hr.connected ? +$('measure').value * fast : 0;
       if (measure) stages.push({ key: 'before', dur: measure });
@@ -1229,6 +1264,7 @@ void main(){
 
   function endSessionEarly() {
     if (!session) return;
+    if (session.kind === 'recover') { parent.postMessage({ type: 'breathfold-recover-end' }, '*'); session.recover = { ...(recoverStatus || {}), early: true }; }
     if (session.stage === 'before' || session.stage === 'tap') { session = null; $('session').textContent = BEGIN[mode()]; refreshMode(); return; }
     nextStage();
   }
@@ -1247,21 +1283,35 @@ void main(){
 
   // what the panel shows depends on the mode; called whenever the mode, session or connection changes
   function refreshMode() {
-    const m = mode(), auto = m === 'adaptive', rest = m === 'justrest';
+    const m = mode(), auto = m === 'adaptive', rest = m === 'justrest', rec = m === 'recover';
     $('sliders').hidden = rest;
-    $('sliders').classList.toggle('auto', auto);
-    for (const k of KEYS) sliders[k].disabled = auto;
-    $('f-hi').hidden = $('f-ho').hidden = auto;
-    $('autonote').hidden = !auto;
+    $('sliders').classList.toggle('auto', auto || rec);
+    for (const k of KEYS) sliders[k].disabled = auto || rec;
+    $('f-hi').hidden = auto || (rec && !recoverPattern[1]);
+    $('f-ho').hidden = auto || (rec && !recoverPattern[3]);
+    $('autonote').hidden = !auto && !rec;
     $('shape').hidden = rest;
-    $('measure').hidden = auto || rest;
+    $('measure').hidden = auto || rest || rec;
+    $('len').hidden = document.querySelector('label[for="len"]').hidden = rec;
     if (!session) $('session').textContent = BEGIN[m];
-    $('session').disabled = !session && (auto || rest) && !hr.connected;
+    $('session').disabled = !session && (auto || rest || rec) && !hr.connected;
     $('easy').hidden = !(session?.kind === 'adaptive' && session.stage === 'breathe');
     // a guided session can't switch mode midway; a pattern session can still change pattern
     $('pattern').disabled = !!session && session.kind !== 'pattern';
-    for (const v in MODES) $('pattern').querySelector(`option[value="${v}"]`).disabled = !!session;
-    if (auto) showRhythm(); else syncOutputs();
+    for (const v in MODES) { const o = $('pattern').querySelector(`option[value="${v}"]`); if (o) o.disabled = !!session; }
+    if (auto) showRhythm();
+    else if (rec) {
+      KEYS.forEach((k, i) => { sliders[k].value = recoverPattern[i]; outs[k].textContent = recoverPattern[i] + 's'; });
+      $('autonote').textContent = recoverText() || 'Pattern set in the Monitor · ends after 2 minutes back in range';
+    } else syncOutputs();
+  }
+  // "heart rate 84, aim below 76" while out of range; "in range 0:40 of 2:00" once back
+  function recoverText() {
+    const r = recoverStatus;
+    if (!session || session.kind !== 'recover' || !r || r.value == null) return '';
+    const what = r.trigger === 'hr' ? 'heart rate' : 'variability', dp = r.trigger === 'hr' ? 0 : 1;
+    if (r.inFor > 0) return `${what} in range · ${fmt(r.inFor)} of ${fmt(r.need)}`;
+    return `${what} ${r.value.toFixed(dp)} ${r.unit} · aim ${r.trigger === 'hr' ? 'below' : 'above'} ${r.limit.toFixed(dp)}`;
   }
 
   // ---- results for Settle heart rate and Just rest
@@ -1308,6 +1358,7 @@ void main(){
       else if (st.low != null && st.start != null) lines.push(`Lowest ${Math.round(st.low)} bpm, ${Math.max(0, st.start - st.low).toFixed(0)} below the start`);
       if (st.d5 != null) lines.push(`First 5 minutes <span class="${st.d5 >= 0 ? 'up' : 'down'}">${st.d5 >= 0 ? '−' : '+'}${Math.abs(st.d5).toFixed(1)} bpm</span>`);
     }
+    if (st && baseLine(st.start, st.end)) lines.push(baseLine(st.start, st.end));
     if (adaptive && ad) {
       const bits = [`slowed ${ad.slowed} time${ad.slowed === 1 ? '' : 's'}`];
       if (ad.eased) bits.push(`eased back ${ad.eased}`);
@@ -1347,12 +1398,13 @@ void main(){
   }
 
   // heart rate (ember) with the breathing rate the pacer set (glow) on the right-hand scale
-  function guidedChartSVG(s) {
+  function guidedChartSVG(s, refs = []) {
     const pts = s.samples;
     if (pts.length < 3) return '';
     const Wc = 600, Hc = 150, padL = 34, padR = 44, padT = 10, padB = 20;
     const tMax = s.clock || 1;
-    let lo = Math.floor(Math.min(...pts.map(p => p[1])) - 2), hi = Math.ceil(Math.max(...pts.map(p => p[1])) + 2);
+    const vals = pts.map(p => p[1]).concat(refs.map(r => r[0]).filter(v => v != null));
+    let lo = Math.floor(Math.min(...vals) - 2), hi = Math.ceil(Math.max(...vals) + 2);
     const X = t => padL + (t / tMax) * (Wc - padL - padR);
     const Y = v => padT + (1 - (v - lo) / (hi - lo)) * (Hc - padT - padB);
     const txt = (x, y, anchor, t, fill = 'rgba(228,236,230,0.5)') => `<text x="${x}" y="${y}" text-anchor="${anchor}" fill="${fill}" font-size="10" font-family="IBM Plex Mono, monospace">${t}</text>`;
@@ -1379,12 +1431,53 @@ void main(){
       <line x1="${padL}" x2="${Wc - padR}" y1="${Y(lo)}" y2="${Y(lo)}" stroke="rgba(228,236,230,0.08)"/>
       ${txt(padL - 6, Y(hi) + 4, 'end', hi)}${txt(padL - 6, Y(lo) + 4, 'end', lo)}
       ${rate}
+      ${refs.filter(r => r[0] != null).map(([v, l, c]) => `<line x1="${padL}" x2="${Wc - padR}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="${c}" stroke-dasharray="3 4"/>${txt(padL + 6, Y(v) - 4, 'start', l, c)}`).join('')}
       <path d="${line}" fill="none" stroke="#e8a08f" stroke-width="1.5" stroke-linejoin="round"/>
     </svg>`;
   }
 
+  // ---- against the Monitor's baseline (only inside the Monitor)
+  function baseLine(start, end) {
+    const b = monitorBase;
+    if (!b?.hr || (start == null && end == null)) return '';
+    const d = v => v == null ? '—' : `<span class="${v - b.hr <= 0 ? 'up' : v - b.hr < b.hrDelta ? '' : 'down'}">${v - b.hr >= 0 ? '+' : '−'}${Math.abs(v - b.hr).toFixed(0)}</span>`;
+    return `Against your baseline of ${Math.round(b.hr)} bpm: started ${d(start)}, ended ${d(end)}`;
+  }
+
+  function showRecoverResults(s) {
+    const r = s.recover || {}, f = s.fast || 1, hrT = r.trigger === 'hr';
+    const unit = r.unit || (hrT ? 'bpm' : ''), dp = hrT ? 0 : 1;
+    $('r-when').textContent = s.startedAt.toLocaleString([], { weekday: 'long', hour: '2-digit', minute: '2-digit' })
+      + ` · ${fmt(s.clock / f)} · recovery`;
+    $('r-title').textContent = r.early ? 'Ended early' : hrT ? 'Heart rate back in range' : 'Variability back in range';
+    const cell = (v, u, d = 0) => v == null ? '<span class="v">—</span>' : `<span class="v">${v.toFixed(d)}<small>${u}</small></span>`;
+    const st = guidedStats(s);
+    $('r-compare').innerHTML = `
+      <span></span><span class="h">Start</span><span class="h">End</span>
+      <span class="k">Heart rate</span>${cell(r.startHr ?? st?.start, 'bpm')}${cell(r.endHr ?? st?.end, 'bpm')}
+      ${r.startVar != null || r.endVar != null ? `<span class="k">Variability</span>${cell(r.startVar, r.varUnit || '', 1)}${cell(r.endVar, r.varUnit || '', 1)}` : ''}`;
+    $('r-compare').hidden = false;
+    const lines = [];
+    if (r.backAfter != null) lines.push(`Back in range after <span class="up">${fmt(r.backAfter)}</span>, held for 2 minutes by ${fmt(r.heldAfter)}`);
+    else if (r.value != null) lines.push(`Still out of range at the end: ${r.value.toFixed(dp)} ${unit}, limit ${r.limit.toFixed(dp)}`);
+    if (r.limit != null && r.base != null) lines.push(`${hrT ? 'Heart rate' : 'Variability'} limit ${r.limit.toFixed(dp)} ${unit}, from your baseline of ${r.base.toFixed(dp)}`);
+    const bl = baseLine(r.startHr ?? st?.start, r.endHr ?? st?.end);
+    if (bl) lines.push(bl);
+    if (r.prev?.n) lines.push(`With this pattern before: typically back in range after ${fmt(r.prev.median)} (${r.prev.n} time${r.prev.n === 1 ? '' : 's'})`);
+    $('r-delta').innerHTML = lines.join('<br>');
+    $('r-delta').hidden = !lines.length;
+    const pat = recoverPattern, words = [`${pat[0]} in`, pat[1] ? `${pat[1]} hold` : '', `${pat[2]} out`, pat[3] ? `${pat[3]} rest` : ''].filter(Boolean).join(' · ');
+    $('r-note').textContent = `Pattern ${words} seconds. Each recovery is saved in the Monitor with the pattern used, so different patterns can be compared later.`
+      + (hrT ? '' : ' Slow breathing itself widens the breath-to-breath swing that variability measures, so it tends to recover quickly while you breathe.');
+    $('r-chart').innerHTML = guidedChartSVG(s, hrT && r.limit != null ? [[r.base, 'baseline', 'rgba(159,212,196,0.6)'], [r.limit, 'limit', 'rgba(232,160,143,0.6)']] : []);
+    $('r-history').innerHTML = '';
+    $('results').hidden = false;
+    $('r-close').focus();
+  }
+
   // ---- results card
   function showResults(s) {
+    if (s.kind === 'recover') return showRecoverResults(s);
     if (s.kind === 'adaptive' || s.kind === 'justrest') return showGuidedResults(s);
     const b = rmssd(s.before.rr), a = rmssd(s.after.rr);
     const hb = mean(s.before.bpm), ha = mean(s.after.bpm);
@@ -1415,6 +1508,11 @@ void main(){
     if (b && a) {
       const d = a.value - b.value, pct = d / b.value * 100;
       lines.push(`HRV <span class="${d >= 0 ? 'up' : 'down'}">${sign(d)}${Math.abs(d).toFixed(1)} ms (${sign(pct)}${Math.abs(pct).toFixed(0)}%)</span>`);
+    }
+    {
+      const sm = s.samples, first = sm.filter(p => p[0] < 30).map(p => p[1]), lastS = sm.filter(p => p[0] > s.clock - 60).map(p => p[1]);
+      const bl = baseLine(hb ?? mean(first), ha ?? mean(lastS));
+      if (bl) lines.push(bl);
     }
     if (swing != null) {
       let l = `Breath swing <span class="up">${swing.toFixed(1)} bpm</span> per breath, over ${sw.length} breaths`;
@@ -1592,6 +1690,7 @@ void main(){
       setWord(running ? ph.word : ($('results').hidden ? 'paused' : 'well done'));
       let c = running ? String(Math.max(1, Math.ceil(ph.d - phaseT))) : '·';
       if (session && running && session.stages[session.idx].dur) c += `   ·   ${fmt(session.stages[session.idx].dur - session.stageT)} left`;
+      else if (session?.kind === 'recover' && running && recoverText()) c += `   ·   ${recoverText()}`;
       countEl.textContent = c;
     }
     $('stat').textContent = `${breaths} breath${breaths === 1 ? '' : 's'} · ${fmt(elapsed)}`;

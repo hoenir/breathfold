@@ -12,14 +12,16 @@ const AWAY_MS = 5 * 60 * 1000;       // back after this long away: a new baselin
 const REFRESH_MS = 2 * 60 * 60 * 1000;   // a baseline this old is renewed
 const IDLE_S = 120;                  // Chrome calls you idle after this long without input
 const DAY_START_H = 4;               // a day runs from 4 am, so a late evening still belongs to that day
-const KEEP_DAYS = 180;
+const REC_HOLD = 2 * 60 * 1000;       // recovery: back in range for this long
+const REC_HR_WIN = 30 * 1000;        // recovery heart rate: the last 30 s
+const REC_VAR_WIN = 90 * 1000;       // recovery variability: the last 90 s
 
 const store = {
   get: keys => chrome.storage.local.get(keys),
   set: obj => chrome.storage.local.set(obj),
 };
 
-let settings = { hrDelta: 10, varPct: 60 };
+let settings = { hrDelta: 10, varPct: 60, recoverPattern: [3, 0, 4, 3] };   // pattern: in, hold, out, rest (s)
 let baseline = null;                 // { start, hr, v, kind: 'rmssd' | 'stv', done }
 let samples = [];                    // { t, bpm, rr: [] }
 let device = null, connected = false, attaching = false, stopped = false, lastEval = 0, lastAlert = 0, snoozeUntil = 0, pausedUntil = 0;
@@ -39,15 +41,15 @@ const dayKey = t => { const d = new Date(t - DAY_START_H * 3600e3); return `${d.
 // With beat-to-beat intervals (chest strap): RMSSD, the standard short-term HRV.
 // With bpm only (Fitbit Air): the spread of heart rate around its own 30-second running mean. That keeps the
 // breath-to-breath ups and downs and drops slow drifts; a rough stand-in for HRV, only comparable with itself.
-function rmssd(rrAll) {
+function rmssd(rrAll, minN = 60) {
   const rr = rrAll.filter(x => x >= 300 && x <= 2000);
-  if (rr.length < 60) return null;
+  if (rr.length < minN) return null;
   let sum = 0, n = 0;
   for (let i = 1; i < rr.length; i++) if (Math.abs(rr[i] - rr[i - 1]) / rr[i - 1] <= 0.2) { sum += (rr[i] - rr[i - 1]) ** 2; n++; }
-  return n >= 40 ? Math.sqrt(sum / n) : null;
+  return n >= minN * 2 / 3 ? Math.sqrt(sum / n) : null;
 }
-function stv(pts) {
-  if (pts.length < 100) return null;
+function stv(pts, minN = 100) {
+  if (pts.length < minN) return null;
   const res = [];
   let lo = 0, hi = 0, sum = 0;
   for (const p of pts) {                     // sliding ±15 s window
@@ -57,8 +59,8 @@ function stv(pts) {
   }
   return sd(res);
 }
-function variability(pts, kind) {
-  return kind === 'rmssd' ? rmssd(pts.flatMap(p => p.rr)) : stv(pts);
+function variability(pts, kind, short) {
+  return kind === 'rmssd' ? rmssd(pts.flatMap(p => p.rr), short ? 40 : 60) : stv(pts, short ? 60 : 100);
 }
 const since = ms => { const t = Date.now() - ms; return samples.filter(p => p.t >= t); };
 // enough readings to trust a window (about one per second, allowing for dropouts)
@@ -82,6 +84,7 @@ function onData(e) {
   if (!(bpm > 0)) return;
   const t = Date.now();
   samples.push({ t, bpm, rr });
+  rawBuf.push([t, bpm, ...rr.map(Math.round)]);
   while (samples.length && samples[0].t < t - KEEP) samples.shift();
   const k = Math.floor(t / 60000);
   if (curMin && curMin.k !== k) flushMinute();
@@ -181,9 +184,7 @@ async function saveDay(rec = today) {
   const { days = [] } = await store.get('days');
   const set = { ['d:' + rec.day]: rec };
   if (!days.includes(rec.day)) {
-    days.push(rec.day); days.sort();
-    const drop = days.splice(0, Math.max(0, days.length - KEEP_DAYS));
-    if (drop.length) chrome.storage.local.remove(drop.map(d => 'd:' + d));
+    days.push(rec.day); days.sort();         // kept for good
     set.days = days;
   }
   await store.set(set);
@@ -209,8 +210,28 @@ async function flushMinute() {
     if (v != null) rec.vars.push([m.k, +v.toFixed(2)]);
   }
   await saveDay(rec);
+  flushRaw();
   renderHistory();
 }
+
+// ---- every reading as it came from the band, kept for good: one storage entry per hour,
+// 'r:<hour since 1970>' = { t0, s: [[ms after t0, bpm, beat intervals in ms…]] }
+let rawBuf = [], rawChain = Promise.resolve();
+function flushRaw() {
+  const buf = rawBuf; rawBuf = [];
+  if (!buf.length) return rawChain;
+  rawChain = rawChain.then(async () => {
+    const byHour = new Map();
+    for (const r of buf) { const h = Math.floor(r[0] / 3600e3); (byHour.get(h) || byHour.set(h, []).get(h)).push(r); }
+    for (const [h, rows] of byHour) {
+      const key = 'r:' + h, got = (await store.get(key))[key] || { t0: h * 3600e3, s: [] };
+      for (const [t, ...rest] of rows) got.s.push([t - got.t0, ...rest]);
+      await store.set({ [key]: got });
+    }
+  }).catch(() => {});
+  return rawChain;
+}
+addEventListener('pagehide', flushRaw);
 
 // ---- baseline and comparison
 async function startBaseline(reason = 'manual') {
@@ -275,6 +296,7 @@ async function evaluate() {
     rec.bases.push({ start: baseline.start, end: now, hr: +baseline.hr.toFixed(1), v: baseline.v == null ? null : +baseline.v.toFixed(2), kind, reason: baseline.reason });
     await saveDay(rec);
     if (baseline.told) baselineNotice(true);
+    guideBaseline();
     renderHistory();
     return render();
   }
@@ -393,10 +415,11 @@ function chart(cur) {
 const APP_URL = 'https://sandervandecruys.be/breathfold/';
 const APP_ORIGIN = new URL(APP_URL).origin;
 let guideOpen = false, guideSeen = 0, guideFrame = null, guideStart = 0;
-function openGuide(pattern) {
+let guideWant = null;                    // a recovery to start once the guide has loaded
+function openGuide(pattern, want) {
   guideSeen = Date.now();
   if (guideOpen) return;                   // already open: leave a running session alone
-  guideOpen = true; guideStart = Date.now();
+  guideOpen = true; guideStart = Date.now(); guideWant = want || null;
   chrome.notifications.clear('baseline');
   const f = document.createElement('iframe');
   f.src = APP_URL + '?embed=monitor' + (pattern ? '&pattern=' + encodeURIComponent(pattern) : '');
@@ -409,7 +432,9 @@ function openGuide(pattern) {
 }
 async function closeGuide() {
   if (!guideOpen) return;
-  guideOpen = false; guideSeen = Date.now();
+  guideOpen = false; guideSeen = Date.now(); guideWant = null;
+  if (recovery && !recovery.done) await finishRecovery(true);
+  recovery = null;
   lastAlert = Math.max(lastAlert, Date.now());   // just breathed: no suggestion for the next half hour
   guideFrame.remove(); guideFrame = null;
   $('guide').hidden = true; document.body.classList.remove('guiding');
@@ -426,10 +451,97 @@ function guideSend(dv) {
   if (guideFrame) guidePost({ type: 'breathfold-hr', name: device?.name, bytes: Array.from(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength)) });
 }
 const guideBand = () => guidePost({ type: 'breathfold-band', connected, name: device?.name });
+const guideBaseline = () => guidePost({ type: 'breathfold-baseline', base: baseline?.done
+  ? { hr: baseline.hr, v: baseline.v, kind: baseline.kind, hrDelta: settings.hrDelta, varPct: settings.varPct } : null });
 addEventListener('message', e => {
-  if (e.origin === APP_ORIGIN && guideFrame && e.source === guideFrame.contentWindow && e.data?.type === 'breathfold-ready') guideBand();
+  if (e.origin !== APP_ORIGIN || !guideFrame || e.source !== guideFrame.contentWindow) return;
+  const type = e.data?.type;
+  if (type === 'breathfold-ready') {
+    guideBand(); guideBaseline();
+    if (guideWant) { const w = guideWant; guideWant = null; startRecovery(w); }
+  } else if (type === 'breathfold-recover-begin') startRecovery({ source: 'guide' });
+  else if (type === 'breathfold-recover-end' && recovery && !recovery.done) finishRecovery(true);
 });
-$('breathe').addEventListener('click', () => openGuide());
+// Breathe: while something is out of range it starts a recovery; otherwise the guide opens as it was left
+$('breathe').addEventListener('click', () => {
+  const cur = baseline?.done && connected ? current() : null;
+  openGuide(null, cur && (cur.hrHigh || cur.varLow) ? { source: 'button' } : null);
+});
+
+// ---- recovery: a fixed breathing pattern until whatever went out of range (heart rate or variability) has been
+// back in range for 2 minutes. Each one is saved with its pattern, so patterns can be compared later.
+let recovery = null;
+function recNow() {
+  const hrPts = since(REC_HR_WIN), vPts = since(REC_VAR_WIN);
+  const hr = hrPts.length >= REC_HR_WIN / 1000 * 0.6 ? mean(hrPts.map(p => p.bpm)) : null;
+  const flat = new Set(vPts.map(p => p.bpm)).size < 3;
+  const v = baseline?.done && vPts.length >= REC_VAR_WIN / 1000 * 0.6 && !flat ? variability(vPts, baseline.kind, true) : null;
+  return { hr, v };
+}
+const r1 = (v, dp = 1) => v == null ? null : +v.toFixed(dp);
+function recStatus() {
+  const r = recovery, now = Date.now(), { hr, v } = recNow();
+  return {
+    trigger: r.trigger, unit: r.trigger === 'hr' ? 'bpm' : r.unit, varUnit: r.unit, limit: r.limit, base: r.base,
+    value: r.trigger === 'hr' ? hr : v, inFor: r.inSince ? (now - r.inSince) / 1000 : 0, need: REC_HOLD / 1000,
+    startHr: r.startHr, startVar: r.startVar, endHr: r1(hr), endVar: r1(v, 2),
+  };
+}
+function startRecovery({ source, alertT }) {
+  if (!guideFrame || !baseline?.done || (recovery && !recovery.done)) return;
+  const now = Date.now(), cur = current();
+  const alert = alertT ? today?.alerts.find(a => a.t === alertT) : null;
+  const recent = today?.alerts.filter(a => now - a.t < 30 * 60 * 1000).slice(-1)[0];
+  // what to watch: what is out of range now, else what the suggestion was about, else heart rate
+  const trigger = cur.hrHigh ? 'hr' : cur.varLow ? 'var' : alert?.type || recent?.type || 'hr';
+  const { hr, v } = recNow();
+  recovery = {
+    start: now, source, alertT: alert?.t || recent?.t || null, trigger, pattern: [...settings.recoverPattern],
+    base: trigger === 'hr' ? baseline.hr : baseline.v, baseHr: baseline.hr, baseVar: baseline.v, kind: baseline.kind,
+    unit: baseline.kind === 'rmssd' ? 'ms' : 'bpm', hrDelta: settings.hrDelta, varPct: settings.varPct,
+    limit: trigger === 'hr' ? baseline.hr + settings.hrDelta : baseline.v * settings.varPct / 100,
+    startHr: r1(hr ?? cur.hr), startVar: r1(v ?? cur.v, 2), inSince: null, firstIn: null, trace: [], done: false,
+  };
+  guidePost({ type: 'breathfold-recover', pattern: recovery.pattern, connected, name: device?.name, status: recStatus() });
+}
+function recTick() {
+  const r = recovery;
+  if (!r || r.done || !guideFrame) return;
+  const now = Date.now(), { hr, v } = recNow(), val = r.trigger === 'hr' ? hr : v;
+  r.trace.push([Math.round((now - r.start) / 1000), r1(hr), r1(v, 2)]);
+  if (r.startHr == null) r.startHr = r1(hr);
+  if (r.startVar == null) r.startVar = r1(v, 2);
+  if (val != null) {                       // no reading (a gap) neither counts nor resets
+    const inRange = r.trigger === 'hr' ? val < r.limit : val > r.limit;
+    if (inRange) { r.firstIn ??= now; r.inSince ??= now; } else r.inSince = null;
+  }
+  if (r.inSince && now - r.inSince >= REC_HOLD) return finishRecovery(false);
+  guidePost({ type: 'breathfold-recover-status', status: recStatus() });
+}
+setInterval(recTick, 5000);
+async function finishRecovery(early) {
+  const r = recovery, now = Date.now();
+  if (!r || r.done) return;
+  r.done = true;
+  const st = recStatus(), sec = t => t == null ? null : Math.round((t - r.start) / 1000);
+  const entry = {
+    start: r.start, end: now, source: r.source, alertT: r.alertT, trigger: r.trigger, pattern: r.pattern,
+    baseHr: r1(r.baseHr), baseVar: r1(r.baseVar, 2), kind: r.kind, hrDelta: r.hrDelta, varPct: r.varPct, limit: r1(r.limit, 2),
+    startHr: r.startHr, startVar: r.startVar, endHr: st.endHr, endVar: st.endVar,
+    firstInAfter: sec(r.firstIn), backAfter: early ? null : sec(r.inSince), heldAfter: early ? null : sec(now),
+    early, trace: r.trace,
+  };
+  const rec = await ensureToday();
+  (rec.recoveries ||= []).push(entry);
+  await saveDay(rec); renderHistory();
+  if (!early) guidePost({ type: 'breathfold-recover-done', status: { ...st, backAfter: entry.backAfter, heldAfter: entry.heldAfter, prev: recPrev(entry) } });
+}
+// earlier recoveries with the same pattern and the same trigger: how long they took to get back in range
+function recPrev(entry) {
+  const same = [...histCache.values()].flatMap(d => d.recoveries || [])
+    .filter(x => x !== entry && !x.early && x.backAfter != null && x.trigger === entry.trigger && String(x.pattern) === String(entry.pattern));
+  return { n: same.length, median: median(same.map(x => x.backAfter)) };
+}
 $('guide-close').addEventListener('click', closeGuide);
 addEventListener('keydown', e => { if (e.key === 'Escape' && guideOpen) closeGuide(); });
 // a suggestion's notification asks for the guide through session storage (this tab may only just be opening)
@@ -437,14 +549,19 @@ async function checkGuideRequest() {
   const { guide } = await chrome.storage.session.get('guide');
   if (!guide) return;
   await chrome.storage.session.remove('guide');
-  if (Date.now() - guide.t < 60000) openGuide(guide.pattern);
+  if (Date.now() - guide.t < 60000) openGuide(guide.pattern, guide.recover ? { source: 'notification', alertT: guide.alertT } : null);
 }
 chrome.storage.onChanged.addListener((ch, area) => { if (area === 'session' && ch.guide?.newValue) checkGuideRequest(); });
 
 // ---- controls
 for (const id of ['hrDelta', 'varPct']) {
-  $(id).addEventListener('input', () => { settings[id] = +$(id).value; store.set({ settings }); render(baseline?.done ? current() : null); });
+  $(id).addEventListener('input', () => { settings[id] = +$(id).value; store.set({ settings }); guideBaseline(); render(baseline?.done ? current() : null); });
 }
+[0, 1, 2, 3].forEach(i => $('rp' + i).addEventListener('change', () => {
+  const el = $('rp' + i), lo = i % 2 ? 0 : 1, v = Math.min(16, Math.max(lo, Math.round(+el.value * 2) / 2 || lo));
+  el.value = v; settings.recoverPattern[i] = v; store.set({ settings });
+}));
+$('export').addEventListener('click', exportAll);
 $('connect').addEventListener('click', connect);
 $('pause').addEventListener('click', async () => {
   // free the band for the phone or tablet; the monitor picks it up again afterwards
@@ -467,6 +584,7 @@ $('test').addEventListener('click', () => chrome.notifications.create('suggest-t
   await chrome.storage.session.set({ running: true });
   if (s.settings) settings = { ...settings, ...s.settings };
   $('hrDelta').value = settings.hrDelta; $('varPct').value = settings.varPct;
+  settings.recoverPattern.forEach((v, i) => { $('rp' + i).value = v; });
   today = await loadDay(dayKey(Date.now()));
   // a fresh Chrome start (or none yet) means a fresh baseline; a reload of this tab keeps the current one
   if (!running || !s.baseline) await startBaseline(running ? 'first' : 'chrome start'); else baseline = s.baseline;
@@ -555,6 +673,7 @@ function renderHistory() {
     <td>${s.over == null ? '—' : s.over ? dur(s.over) : '0'}</td>
     <td>${s.alerts ? `${s.alerts}${s.opened ? ` · ${s.opened} opened` : ''}` : '—'}</td></tr>`).join('');
 
+  renderRecoveries();
   if (!selDay || !histCache.has(selDay)) selDay = days[days.length - 1];
   const rec = histCache.get(selDay);
   $('day-title').textContent = dayLabel(selDay, true);
@@ -620,6 +739,34 @@ function dayDetailSVG(rec) {
     ${svgText(pl - 5, Y(hi) + 4, 'end', hi)}${svgText(pl - 5, Y(lo) + 4, 'end', lo)}
     ${shade}${hourTicks.join('')}${ref}${marks}
     <path d="${d}" fill="none" stroke="#e8a08f" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
+}
+
+// recoveries: by pattern (how long until back in range), and the latest ones
+const mmss = sec => `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
+function renderRecoveries() {
+  const all = [...histCache.values()].flatMap(d => d.recoveries || []).sort((a, b) => b.start - a.start);
+  $('rec-card').hidden = !all.length;
+  if (!all.length) return;
+  const pat = p => `${p[0]}·${p[1]}·${p[2]}·${p[3]}`, what = t => t === 'hr' ? 'heart rate' : 'variability';
+  const groups = new Map();
+  for (const r of all) { const k = pat(r.pattern) + '|' + r.trigger; (groups.get(k) || groups.set(k, []).get(k)).push(r); }
+  $('rec-sum').innerHTML = [...groups].map(([k, rs]) => {
+    const ok = rs.filter(r => !r.early && r.backAfter != null).map(r => r.backAfter);
+    const [p, t] = k.split('|');
+    return `<tr><td>${p}</td><td>${what(t)}</td><td>${rs.length}</td><td>${ok.length ? mmss(median(ok)) : '—'}</td><td>${rs.length - ok.length || '—'}</td></tr>`;
+  }).join('');
+  $('rec-rows').innerHTML = all.slice(0, 12).map(r => `<tr><td>${dayLabel(dayKey(r.start))} ${clock(r.start)}</td><td>${what(r.trigger)}</td><td>${pat(r.pattern)}</td>
+    <td>${r.startHr != null ? Math.round(r.startHr) : '—'} → ${r.endHr != null ? Math.round(r.endHr) : '—'}</td>
+    <td>${r.early ? 'ended early' : r.backAfter != null ? mmss(r.backAfter) : '—'}</td></tr>`).join('');
+}
+
+// everything kept, for analysis elsewhere: settings, every day, every recovery and every raw reading
+async function exportAll() {
+  await flushRaw();
+  const all = await chrome.storage.local.get(null);
+  const blob = new Blob([JSON.stringify({ exported: new Date().toISOString(), format: 'breathfold-monitor-1', ...all })], { type: 'application/json' });
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: `breathfold-monitor-all-${dayKey(Date.now())}.json` });
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
 // every minute in the chosen range, for a spreadsheet
