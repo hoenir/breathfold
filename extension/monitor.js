@@ -1357,7 +1357,10 @@ function rangeDays() {
 }
 const STAGE = { deep: ['#9fd4c4', 'deep'], light: ['rgba(159,212,196,0.42)', 'light'], rem: ['#b7a8dc', 'REM'], awake: ['#e8a08f', 'awake'] };
 function fitCharts() {
-  const days = rangeDays(), fits = days.map(d => histCache.get(d)?.fit || null);
+  let days = rangeDays(), fits = days.map(d => histCache.get(d)?.fit || null);
+  // start at the first day with Fitbit data (showing at least a week), so a short history isn't squeezed to one side
+  const first = fits.findIndex(Boolean), cut = Math.max(0, Math.min(first, days.length - 7));
+  if (first > 0) { days = days.slice(cut); fits = fits.slice(cut); }
   if (!fits.some(Boolean)) return `<p class="note">${fit.refresh ? 'No Fitbit data in this range yet.' : 'Connect Fitbit below to see sleep and activity here.'}</p>`;
   const asleep = fits.map(f => f?.sleep?.asleep).filter(v => v != null), steps = fits.map(f => f?.steps).filter(v => v != null);
   const workouts = fits.reduce((n, f) => n + (f?.ex?.length || 0), 0);
