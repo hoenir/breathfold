@@ -91,6 +91,13 @@
   }
   .pat { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; color: var(--dim); }
   .pat label { display: flex; gap: 6px; align-items: center; }
+  #checkin { border-color: rgba(159, 212, 196, 0.45); }
+  .ci-q { display: grid; grid-template-columns: 5.5em 4.5em repeat(5, 2.4em) auto; gap: 6px; align-items: center; }
+  .ci-q .k, .ci-lo, .ci-hi { color: var(--dim); font-size: 0.75rem; }
+  .ci-lo { text-align: right; }
+  .ci-q button { padding: 5px 0; border-radius: 8px; }
+  .ci-q button.on { background: rgba(159, 212, 196, 0.2); color: var(--moon); }
+  #ci-note { flex: 1; min-width: 12em; }
   @media (max-width: 520px) { .grid { grid-template-columns: auto 1fr 1fr; } .grid .lim { display: none; } }
 </style>
 </head>
@@ -106,6 +113,16 @@
       <button id="breathe" class="primary" type="button" title="Open the breathing guide here, using this band">Breathe</button>
     </div>
   </div>
+
+  <section class="card" id="checkin" hidden>
+    <div class="head"><h2>How are you starting?</h2><span class="note">a few seconds, then carry on</span></div>
+    <div id="ci-qs"></div>
+    <div class="row">
+      <input id="ci-note" type="text" maxlength="200" placeholder="note, if anything stands out (coffee, bad night…)" autocomplete="off">
+      <button type="button" id="ci-save" class="primary" disabled>Save</button>
+      <button type="button" id="ci-skip">Skip</button>
+    </div>
+  </section>
 
   <section class="card">
     <div class="live"><b id="bpm">--</b><span class="unit">bpm</span><span class="state idle" id="state">not connected</span></div>
@@ -138,6 +155,11 @@
     <div class="row">
       <button id="rebase" type="button">New baseline from now</button>
       <button id="test" type="button">Test notification</button>
+      <button id="checkin-now" type="button">Check in now</button>
+    </div>
+    <div class="pat">
+      <label><input id="ci-on" type="checkbox"> Check-in at the start of a computer session</label>
+      <label>after <input id="ci-away" type="number" min="10" max="240" step="5"> min away</label>
     </div>
     <p class="note" id="var-note"></p>
     <p class="note" id="aw-status"></p>

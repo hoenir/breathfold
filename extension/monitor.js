@@ -15,13 +15,14 @@ const DAY_START_H = 4;               // a day runs from 4 am, so a late evening 
 const REC_HOLD = 2 * 60 * 1000;       // recovery: back in range for this long
 const REC_HR_WIN = 30 * 1000;        // recovery heart rate: the last 30 s
 const REC_VAR_WIN = 90 * 1000;       // recovery variability: the last 90 s
+const CHECKIN_WAIT = 30 * 60 * 1000;  // an unanswered check-in is put away (and noted as skipped) after this
 
 const store = {
   get: keys => chrome.storage.local.get(keys),
   set: obj => chrome.storage.local.set(obj),
 };
 
-let settings = { hrDelta: 10, varPct: 60, recoverPattern: [3, 0, 4, 3] };   // pattern: in, hold, out, rest (s)
+let settings = { hrDelta: 10, varPct: 60, recoverPattern: [3, 0, 4, 3], checkin: true, checkinAway: 45 };   // pattern: in, hold, out, rest (s)
 let baseline = null;                 // { start, hr, v, kind: 'rmssd' | 'stv', done }
 let samples = [];                    // { t, bpm, rr: [] }
 let device = null, connected = false, attaching = false, stopped = false, lastEval = 0, lastAlert = 0, snoozeUntil = 0, pausedUntil = 0;
@@ -266,6 +267,7 @@ async function onIdleState(st) {
   userActive = true;
   const away = awaySince; awaySince = null;
   if (guideOpen) guideSeen = now;          // sitting still with the breathing guide isn't being away
+  if (away != null && now - away >= settings.checkinAway * 60000 && guideSeen < away) offerCheckin('back');
   if (away != null && now - away >= AWAY_MS && guideSeen < away && baseline?.done && baseline.end <= away && baseline.day === dayKey(now)) await startBaseline('back');
   else checkBaseline();
 }
@@ -963,6 +965,11 @@ for (const id of ['hrDelta', 'varPct']) {
   const el = $('rp' + i), lo = i % 2 ? 0 : 1, v = Math.min(16, Math.max(lo, Math.round(+el.value * 2) / 2 || lo));
   el.value = v; settings.recoverPattern[i] = v; store.set({ settings });
 }));
+$('ci-on').addEventListener('change', () => { settings.checkin = $('ci-on').checked; store.set({ settings }); });
+$('ci-away').addEventListener('change', () => {
+  const v = Math.min(240, Math.max(10, Math.round(+$('ci-away').value) || 45));
+  $('ci-away').value = v; settings.checkinAway = v; store.set({ settings });
+});
 $('export').addEventListener('click', exportAll);
 $('connect').addEventListener('click', connect);
 $('pause').addEventListener('click', async () => {
@@ -978,6 +985,65 @@ $('test').addEventListener('click', () => chrome.notifications.create('suggest-t
   buttons: [{ title: 'Start recovery' }, { title: 'Not now (1 h)' }], requireInteraction: true,
 }, () => setTimeout(() => chrome.notifications.clear('suggest-test'), 10000)));
 
+// ---- check-in: at the start of a computer session (Chrome starting, or back after a long time away), three
+// taps on how you are, plus a note if you like. It sits at the top of this tab with a short notification and is
+// put away after half an hour; skipped ones are kept too. Answered or not, it never blocks anything.
+const CHECKIN_Q = [['tension', 'Tension', 'calm', 'tense'], ['energy', 'Energy', 'drained', 'energetic'], ['mood', 'Mood', 'low', 'good']];
+let checkin = null;                  // the open one: { t, reason, tension, energy, mood }
+async function offerCheckin(reason) {
+  if (checkin || (!settings.checkin && reason !== 'manual')) return;
+  checkin = { t: Date.now(), reason };
+  await chrome.storage.session.set({ checkin });
+  renderCheckin();
+  if (reason !== 'manual') {
+    chrome.notifications.create('checkin', { type: 'basic', iconUrl: 'icon-128.png', title: 'Quick check-in?',
+      message: 'Three taps on how you\'re starting this session. It\'s waiting in the Monitor tab.', silent: true }, () => setTimeout(() => chrome.notifications.clear('checkin'), 10000));
+  }
+}
+async function closeCheckin(save) {
+  if (!checkin) return;
+  const c = checkin; checkin = null;
+  await chrome.storage.session.remove('checkin');
+  chrome.notifications.clear('checkin');
+  const rec = await ensureToday(), now = Date.now();
+  const hrs = samples.filter(s => s.t >= now - HR_WIN).map(s => s.bpm);
+  const entry = { t: c.t, reason: c.reason };
+  if (save) {
+    Object.assign(entry, { answered: now, tension: c.tension ?? null, energy: c.energy ?? null, mood: c.mood ?? null, hr: hrs.length ? Math.round(mean(hrs)) : null });
+    const note = $('ci-note').value.trim().slice(0, 200);
+    if (note) entry.note = note;
+  } else entry.skipped = true;
+  (rec.checkins ||= []).push(entry);
+  await saveDay(rec);
+  $('ci-note').value = '';
+  renderCheckin(); renderHistory();
+}
+function renderCheckin() {
+  $('checkin').hidden = !checkin;
+  if (!checkin) return;
+  $('ci-qs').innerHTML = CHECKIN_Q.map(([key, label, lo, hi]) => `<div class="ci-q"><span class="k">${label}</span><span class="ci-lo">${lo}</span>
+    ${[1, 2, 3, 4, 5].map(v => `<button type="button" data-q="${key}" data-v="${v}" class="${checkin[key] === v ? 'on' : ''}">${v}</button>`).join('')}<span class="ci-hi">${hi}</span></div>`).join('');
+  $('ci-save').disabled = !CHECKIN_Q.some(([k]) => checkin[k] != null);
+}
+$('ci-qs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-q]');
+  if (!b || !checkin) return;
+  checkin[b.dataset.q] = checkin[b.dataset.q] === +b.dataset.v ? undefined : +b.dataset.v;   // tap again to clear
+  chrome.storage.session.set({ checkin });
+  renderCheckin();
+});
+$('ci-save').addEventListener('click', () => closeCheckin(true));
+$('ci-skip').addEventListener('click', () => closeCheckin(false));
+$('checkin-now').addEventListener('click', () => offerCheckin('manual'));
+setInterval(() => { if (checkin && Date.now() - checkin.t > CHECKIN_WAIT) closeCheckin(false); }, 60000);
+function dayCheckins(rec) {
+  const list = rec.checkins || [];
+  if (!list.length) return '';
+  const esc = x => x.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+  return `<p class="note">Check-ins: ${list.map(c => `${clock(c.answered || c.t)} ${c.skipped ? 'skipped'
+    : CHECKIN_Q.filter(([k]) => c[k] != null).map(([k, l]) => `${l.toLowerCase()} ${c[k]}`).join(', ') + (c.hr ? ` (${c.hr} bpm)` : '') + (c.note ? ` “${esc(c.note)}”` : '')}`).join(' · ')}</p>`;
+}
+
 // ---- start
 (async () => {
   const s = await store.get(['settings', 'baseline']);
@@ -990,6 +1056,10 @@ $('test').addEventListener('click', () => chrome.notifications.create('suggest-t
   today = await loadDay(dayKey(Date.now()));
   // a fresh Chrome start (or none yet) means a fresh baseline; a reload of this tab keeps the current one
   if (!running || !s.baseline) await startBaseline(running ? 'first' : 'chrome start'); else baseline = s.baseline;
+  $('ci-on').checked = settings.checkin; $('ci-away').value = settings.checkinAway;
+  ({ checkin = null } = await chrome.storage.session.get('checkin'));
+  renderCheckin();
+  if (!running) offerCheckin('chrome start');
   // are you at the computer? (no new-day baseline and no notifications while away or locked)
   chrome.idle.setDetectionInterval(IDLE_S);
   chrome.idle.onStateChanged.addListener(onIdleState);
@@ -1053,7 +1123,7 @@ function inRange() {
   const cutoff = dayKey(Date.now() - (range - 1) * 86400e3);
   return [...histCache.keys()].sort().filter(d => {
     const r = histCache.get(d);
-    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length || r.act?.length || r.aw?.length || r.fit || r.cal?.length);
+    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length || r.act?.length || r.aw?.length || r.fit || r.cal?.length || r.checkins?.length);
   });
 }
 
@@ -1082,7 +1152,7 @@ function renderHistory() {
   const rec = histCache.get(selDay);
   $('day-title').textContent = dayLabel(selDay, true);
   $('day-chart').innerHTML = dayDetailSVG(rec) || '<p class="note">No heart-rate data on this day.</p>';
-  $('day-act').innerHTML = dayFit(rec) + dayCal(rec) + dayActivity(rec);
+  $('day-act').innerHTML = dayCheckins(rec) + dayFit(rec) + dayCal(rec) + dayActivity(rec);
   document.querySelectorAll('#hist-rows tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.day === selDay));
 }
 
@@ -1234,18 +1304,21 @@ async function exportAll() {
 // every minute in the chosen range, for a spreadsheet
 function downloadCSV() {
   const rows = [['day', 'time', 'heart_rate', 'readings', 'baseline_hr', 'baseline_variability', 'variability_5min', 'suggestion',
-    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind', 'top_program', 'sleep_min_last_night', 'resting_hr_fitbit', 'hrv_fitbit_ms', 'steps_day', 'in_meeting', 'meeting_people', 'meeting_video']];
+    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind', 'top_program', 'sleep_min_last_night', 'resting_hr_fitbit', 'hrv_fitbit_ms', 'steps_day', 'in_meeting', 'meeting_people', 'meeting_video', 'checkin_tension', 'checkin_energy', 'checkin_mood', 'checkin_note']];
   for (const day of inRange()) {
     const rec = histCache.get(day);
     const vars = new Map(rec.vars), alerts = new Map(rec.alerts.map(a => [Math.floor(a.t / 60000), a]));
     const acts = new Map((rec.act || []).map(a => [a.k, a])), aws = new Map(rec.aw || []);
+    const cis = new Map((rec.checkins || []).filter(c => !c.skipped).map(c => [Math.floor(c.answered / 60000), c]));
+    const q = x => x == null ? '' : `"${String(x).replace(/"/g, '""')}"`;
     for (const [k, bpm, n] of rec.min) {
       const t = new Date(k * 60000), a = alerts.get(k), base = baseAt(rec, k), x = acts.get(k);
       rows.push([day, t.toTimeString().slice(0, 5), bpm, n, base?.hr ?? '', base?.v ?? '', vars.get(k) ?? '',
         a ? `${a.type}${a.opened ? ' (opened)' : a.snoozed ? ' (not now)' : ''}` : '',
         x?.active ?? '', x?.chrome ?? '', x?.other ?? '', x ? topSite(x) ?? '' : '', x?.tabs ?? '', x?.apps ?? '', x?.audio ?? '', x?.call ?? '',
         x?.typed ?? '', x?.keys ?? '', x?.scroll ?? '', x?.wheel ?? '', x?.clicks ?? '', x?.move ?? '', x ? minuteKind(x) ?? '' : '', aws.has(k) ? topApp(aws.get(k)) ?? '' : '',
-        rec.fit?.sleep?.asleep ?? '', rec.fit?.rhr ?? '', rec.fit?.hrv?.avg ?? '', rec.fit?.steps ?? '', ...(m => m ? [1, m.others, m.video ? 1 : 0] : [0, '', ''])((rec.cal || []).find(e => isMeeting(e) && e.start < (k + 1) * 60000 && e.end > k * 60000))]);
+        rec.fit?.sleep?.asleep ?? '', rec.fit?.rhr ?? '', rec.fit?.hrv?.avg ?? '', rec.fit?.steps ?? '', ...(m => m ? [1, m.others, m.video ? 1 : 0] : [0, '', ''])((rec.cal || []).find(e => isMeeting(e) && e.start < (k + 1) * 60000 && e.end > k * 60000)),
+        ...(c => c ? [c.tension ?? '', c.energy ?? '', c.mood ?? '', q(c.note)] : ['', '', '', ''])(cis.get(k))]);
     }
   }
   const blob = new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
