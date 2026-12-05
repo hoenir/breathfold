@@ -728,12 +728,13 @@ setTimeout(() => awSync(true), 10000);   // after the start-up has loaded today
 // sleep (times, minutes asleep and awake, stages), naps, steps, resting heart rate and daily HRV, and stores
 // them in the day record as `fit`. The last 3 days are fetched again each time, as late syncs fill them in.
 const GH = 'https://health.googleapis.com/v4/users/me/';
-const GH_SCOPES = ['sleep', 'activity_and_fitness', 'health_metrics_and_measurements'].map(x => `https://www.googleapis.com/auth/googlehealth.${x}.readonly`)
-  .concat('https://www.googleapis.com/auth/calendar.events.readonly');   // calendar: times and who else, never titles
-let fit = { clientId: '', clientSecret: '', refresh: '', access: '', expires: 0 }, fitStatus = '', fitBusy = false;
+// The Google Health API refuses tokens that also carry other scopes, so the calendar has a sign-in of its own
+const GH_SCOPES = ['sleep', 'activity_and_fitness', 'health_metrics_and_measurements'].map(x => `https://www.googleapis.com/auth/googlehealth.${x}.readonly`);
+const CAL_SCOPES = ['https://www.googleapis.com/auth/calendar.events.readonly'];   // times and who else, never titles
+let fit = { clientId: '', clientSecret: '', refresh: '', access: '', expires: 0, calRefresh: '', calAccess: '', calExpires: 0 }, fitStatus = '', fitBusy = false;
 const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const fitSave = () => store.set({ fitbitAuth: fit });
-async function fitConnect() {
+async function fitConnect(cal) {
   fit.clientId = $('fit-id').value.trim(); fit.clientSecret = $('fit-secret').value.trim();
   if (!fit.clientId || !fit.clientSecret) return fitShow('Paste the client ID and secret first.');
   await fitSave();
@@ -742,15 +743,16 @@ async function fitConnect() {
   const state = b64url(crypto.getRandomValues(new Uint8Array(12))), redirect = chrome.identity.getRedirectURL();
   const url = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
     client_id: fit.clientId, redirect_uri: redirect, response_type: 'code', access_type: 'offline', prompt: 'consent',
-    scope: GH_SCOPES.join(' '), code_challenge: challenge, code_challenge_method: 'S256', state });
+    scope: (cal ? CAL_SCOPES : GH_SCOPES).join(' '), code_challenge: challenge, code_challenge_method: 'S256', state });
   try {
     const back = new URL(await chrome.identity.launchWebAuthFlow({ url, interactive: true }));
     const q = back.searchParams;
     if (q.get('error') || q.get('state') !== state || !q.get('code')) throw new Error(q.get('error') || 'no code returned');
     const tok = await fitTokenCall({ code: q.get('code'), redirect_uri: redirect, grant_type: 'authorization_code', code_verifier: verifier });
-    Object.assign(fit, { access: tok.access_token, expires: Date.now() + (tok.expires_in - 60) * 1000, refresh: tok.refresh_token || fit.refresh });
+    if (cal) Object.assign(fit, { calAccess: tok.access_token, calExpires: Date.now() + (tok.expires_in - 60) * 1000, calRefresh: tok.refresh_token || fit.calRefresh });
+    else Object.assign(fit, { access: tok.access_token, expires: Date.now() + (tok.expires_in - 60) * 1000, refresh: tok.refresh_token || fit.refresh });
     await fitSave();
-    fitShow('Connected. Fetching…');
+    fitShow(cal ? 'Calendar connected. Fetching…' : 'Connected. Fetching…');
     fitSync(true);
   } catch (e) { fitShow('Could not connect: ' + e.message); }
 }
@@ -761,13 +763,14 @@ async function fitTokenCall(params) {
   if (!r.ok) { const err = new Error(j.error_description || j.error || 'token error ' + r.status); err.code = j.error; throw err; }
   return j;
 }
-async function fitAccess() {
-  if (fit.access && Date.now() < fit.expires) return fit.access;
-  if (!fit.refresh) throw Object.assign(new Error('not connected'), { code: 'none' });
-  const tok = await fitTokenCall({ refresh_token: fit.refresh, grant_type: 'refresh_token' });
-  Object.assign(fit, { access: tok.access_token, expires: Date.now() + (tok.expires_in - 60) * 1000 });
+async function fitAccess(cal) {
+  const [A, E, R] = cal ? ['calAccess', 'calExpires', 'calRefresh'] : ['access', 'expires', 'refresh'];
+  if (fit[A] && Date.now() < fit[E]) return fit[A];
+  if (!fit[R]) throw Object.assign(new Error('not connected'), { code: 'none' });
+  const tok = await fitTokenCall({ refresh_token: fit[R], grant_type: 'refresh_token' });
+  Object.assign(fit, { [A]: tok.access_token, [E]: Date.now() + (tok.expires_in - 60) * 1000 });
   await fitSave();
-  return fit.access;
+  return fit[A];
 }
 async function ghCall(path, body) {
   for (let attempt = 0; ; attempt++) {
@@ -799,7 +802,7 @@ async function ghDaily(type, field, from) {
 const ymd = d => d && `${d.year}-${String(d.month).padStart(2, '0')}-${String(d.day).padStart(2, '0')}`;
 const num = v => v == null || v === '' ? null : +v;
 async function fitSync(force) {
-  if (fitBusy || !fit.refresh) return;
+  if (fitBusy || (!fit.refresh && !fit.calRefresh)) return;
   const { fitLast = 0, fitFrom } = await store.get(['fitLast', 'fitFrom']);
   if (!force && Date.now() - fitLast < 3 * 3600e3) return;
   fitBusy = true;
@@ -807,6 +810,8 @@ async function fitSync(force) {
     const todayK = dayKey(Date.now());
     let from = fitFrom;                      // first time: back to the monitor's first day (at most a year)
     if (!from) { const { days = [] } = await store.get('days'); from = days[0] || todayK; from = from < dayKey(Date.now() - 365 * 86400e3) ? dayKey(Date.now() - 365 * 86400e3) : from; }
+    let healthMsg = 'Fitbit not connected', calMsg = '';
+    if (fit.refresh) try {             // the Fitbit part; its failure no longer stops the calendar
     const got = new Map(), put = (day, key, val) => { if (day && day >= from) { const o = got.get(day) || got.set(day, {}).get(day); o[key] = val; } };
     // sleep: each session goes to the day it ended on; the main one is "the night", the rest are naps
     const sleeps = await ghPages(`dataTypes/sleep/dataPoints:reconcile?pageSize=25&dataSourceFamily=${encodeURIComponent('users/me/dataSourceFamilies/google-wearables')}&filter=${encodeURIComponent(`sleep.interval.civil_end_time >= "${from}"`)}`);
@@ -849,14 +854,21 @@ async function fitSync(force) {
       rec.fit = { ...(rec.fit || {}), ...vals, fetched: Date.now() };
       await saveDay(rec);
     }
-    const calMsg = await calSync(from, todayK);
-    await store.set({ fitLast: Date.now(), fitFrom: dayKey(Date.now() - 3 * 86400e3) });
-    fitShow(`Connected · ${got.size} day${got.size === 1 ? '' : 's'} updated at ${clock(Date.now())}${calMsg}`);
+    healthMsg = `Fitbit: ${got.size} day${got.size === 1 ? '' : 's'} updated at ${clock(Date.now())}`;
+    } catch (e) {
+      healthMsg = e.reason === 'ACCOUNT_NOT_LINKED' ? 'Google says your account isn\'t linked yet: sign in to the Google Health app on your phone with this Google account, then press Fetch now.'
+        : e.code === 'invalid_grant' ? 'The Fitbit sign-in has expired (in Testing mode Google ends it after 7 days). Press Connect again.'
+        : /scope/i.test(e.message) ? 'Fitbit refused the old combined sign-in. Press Connect once more to get a Fitbit-only one.'
+        : 'Fitbit fetch failed: ' + e.message;
+      calMsg = null;
+    }
+    const ok = calMsg !== null;
+    calMsg = await calSync(from, todayK);
+    if (ok) await store.set({ fitLast: Date.now(), fitFrom: dayKey(Date.now() - 3 * 86400e3) });
+    fitShow(healthMsg + calMsg);
     renderHistory();
   } catch (e) {
-    fitShow(e.reason === 'ACCOUNT_NOT_LINKED' ? 'Google says your account isn\'t linked yet: sign in to the Google Health app on your phone with this Google account, then press Fetch now.'
-      : e.code === 'invalid_grant' ? 'The sign-in has expired (in Testing mode Google ends it after 7 days). Press Connect again.'
-      : 'Fetch failed: ' + e.message);
+    fitShow('Fetch failed: ' + e.message);
   } finally { fitBusy = false; }
 }
 // ---- calendar (primary Google Calendar): for each day, its timed events with only what matters here: start,
@@ -864,6 +876,7 @@ async function fitSync(force) {
 // descriptions and names are never fetched. Stored in the day record as `cal`, replaced whole on each fetch so
 // moved or cancelled events don't linger.
 async function calSync(from, todayK) {
+  if (!fit.calRefresh) return ' · calendar not connected';
   try {
     const t0 = new Date(from + 'T00:00'), t1 = new Date(Date.parse(todayK + 'T00:00') + 2 * 86400e3);
     const fields = 'items(status,start,end,transparency,eventType,hangoutLink,attendees(self,responseStatus,resource),conferenceData(entryPoints(entryPointType))),nextPageToken';
@@ -872,7 +885,7 @@ async function calSync(from, todayK) {
     do {
       const q = new URLSearchParams({ timeMin: t0.toISOString(), timeMax: t1.toISOString(), singleEvents: 'true', orderBy: 'startTime', maxResults: '2500', fields });
       if (token) q.set('pageToken', token);
-      const r = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?' + q, { headers: { Authorization: 'Bearer ' + await fitAccess() } });
+      const r = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?' + q, { headers: { Authorization: 'Bearer ' + await fitAccess(true) } });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { const e = new Error(j.error?.message || 'Calendar ' + r.status); e.status = r.status; throw e; }
       items.push(...(j.items || [])); token = j.nextPageToken;
@@ -897,7 +910,8 @@ async function calSync(from, todayK) {
     }
     return ` · calendar ✓`;
   } catch (e) {
-    return e.status === 403 ? ' · calendar not allowed yet: enable the Calendar API and press Connect again'
+    return e.code === 'invalid_grant' ? ' · calendar sign-in expired: press Connect calendar'
+      : e.status === 403 ? ' · calendar refused: is the Google Calendar API enabled in your project?'
       : ` · calendar failed: ${e.message}`;
   }
 }
@@ -920,7 +934,8 @@ function fitShow(msg) {
   if (!$('fit-status')) return;
   $('fit-status').textContent = fitStatus || (fit.refresh ? 'Connected' : 'Not connected');
   $('fit-redirect').textContent = chrome.identity?.getRedirectURL?.() || '';
-  $('fit-sync').hidden = $('fit-off').hidden = !fit.refresh;
+  $('fit-sync').hidden = $('fit-off').hidden = !fit.refresh && !fit.calRefresh;
+  $('fit-cal').hidden = !fit.clientId || !!fit.calRefresh;
   $('fit-setup').open = !fit.refresh;
 }
 async function fitInit() {
@@ -928,11 +943,12 @@ async function fitInit() {
   if (fitbitAuth) fit = { ...fit, ...fitbitAuth };
   $('fit-id').value = fit.clientId; $('fit-secret').value = fit.clientSecret;
   fitShow();
-  $('fit-connect').addEventListener('click', fitConnect);
+  $('fit-connect').addEventListener('click', () => fitConnect(false));
+  $('fit-cal').addEventListener('click', () => fitConnect(true));
   $('fit-sync').addEventListener('click', () => fitSync(true));
   $('fit-off').addEventListener('click', async () => {
-    if (fit.refresh) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(fit.refresh), { method: 'POST' }).catch(() => {});
-    Object.assign(fit, { refresh: '', access: '', expires: 0 }); await fitSave(); fitShow('Disconnected. The data already fetched stays.');
+    for (const t of [fit.refresh, fit.calRefresh]) if (t) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(t), { method: 'POST' }).catch(() => {});
+    Object.assign(fit, { refresh: '', access: '', expires: 0, calRefresh: '', calAccess: '', calExpires: 0 }); await fitSave(); fitShow('Disconnected. The data already fetched stays.');
   });
   setTimeout(() => fitSync(), 20000);
   setInterval(() => fitSync(), 15 * 60 * 1000);

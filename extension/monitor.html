@@ -145,6 +145,7 @@
 
   <section class="card" id="fitbit">
     <div class="head"><h2>Fitbit and calendar</h2>
+      <button type="button" id="fit-cal" hidden>Connect calendar</button>
       <button type="button" id="fit-sync" hidden>Fetch now</button>
       <button type="button" id="fit-off" hidden>Disconnect</button>
     </div>
@@ -158,7 +159,7 @@
         <li>Under <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noopener">Google Auth Platform</a>: set up the consent screen (External), add yourself as a test user, and on Data Access add the three Google Health scopes: sleep, activity and fitness, health metrics and measurements (read-only).</li>
         <li>Create an OAuth client of type <b>Web application</b>, with this authorized redirect URI: <code id="fit-redirect"></code></li>
         <li>Paste its client ID and secret below and press Connect.</li>
-        <li>For the calendar: enable the <a href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com" target="_blank" rel="noopener">Google Calendar API</a>, add the scope <code>calendar.events.readonly</code> on Data Access, and press Connect again.</li>
+        <li>For the calendar: enable the <a href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com" target="_blank" rel="noopener">Google Calendar API</a>, add the scope <code>calendar.events.readonly</code> on Data Access, and press <b>Connect calendar</b> (a separate sign-in: Google Health refuses sign-ins that carry other permissions).</li>
       </ol>
       <div class="pat" style="margin-bottom:8px">
         <label>Client ID <input id="fit-id" type="text" style="width:22em" autocomplete="off"></label>
