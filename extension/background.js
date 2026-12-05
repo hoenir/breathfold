@@ -13,7 +13,13 @@ async function ensureMonitor(focus) {
 
 // open the monitor whenever Chrome starts; it takes a fresh baseline from the first five minutes of data
 chrome.runtime.onStartup.addListener(() => ensureMonitor(false));
-chrome.runtime.onInstalled.addListener(() => ensureMonitor(true));
+chrome.runtime.onInstalled.addListener(async () => {
+  ensureMonitor(true);
+  // pages already open don't get the counting script until they reload; add it to them now
+  for (const tab of await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })) {
+    chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['activity.js'] }).catch(() => {});
+  }
+});
 chrome.action.onClicked.addListener(() => ensureMonitor(true));
 
 // open the breathing guide over the monitor tab and start a recovery session straight away

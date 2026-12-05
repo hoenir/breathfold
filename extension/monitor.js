@@ -586,7 +586,7 @@ function siteOf(url) {
 const isCall = url => { if (!url) return false; const s = url.replace(/^https?:\/\/(www\.)?/, ''); return CALLS.some(r => r.test(s)); };
 let actSeen = null, actBusy = false, actAgain = false;
 const actBuckets = new Map();               // minute -> { k, chrome, active, tabs, apps, audio, call, sites }
-const actBucket = k => actBuckets.get(k) || actBuckets.set(k, { k, chrome: 0, active: 0, other: 0, tabs: 0, apps: 0, audio: 0, call: 0, sites: {} }).get(k);
+const actBucket = k => actBuckets.get(k) || actBuckets.set(k, { k, chrome: 0, active: 0, other: 0, tabs: 0, apps: 0, audio: 0, call: 0, sites: {}, typed: 0, keys: 0, scroll: 0, wheel: 0, clicks: 0, move: 0 }).get(k);
 function actCredit(st, from, to) {
   to = Math.min(to, from + 65000);           // a long gap (sleep, a frozen tab) isn't credited
   for (let t = from; t < to;) {
@@ -624,12 +624,13 @@ async function actFlush(curK) {
   const byDay = new Map();
   for (const k of done) {
     const b = actBuckets.get(k); actBuckets.delete(k);
-    if (b.active < 1 && b.chrome < 1 && b.audio < 1 && b.call < 1) continue;   // nothing happened: not worth a row
+    if (b.active < 1 && b.chrome < 1 && b.audio < 1 && b.call < 1 && !b.typed && !b.scroll) continue;   // nothing happened: not worth a row
     const sites = {};
     for (const [site, sec] of Object.entries(b.sites)) if (sec >= 1) sites[site] = Math.round(sec);
     const day = dayKey(k * 60000);
     (byDay.get(day) || byDay.set(day, []).get(day)).push({ k, chrome: Math.round(b.chrome), active: Math.round(b.active), other: Math.round(b.other),
-      tabs: b.tabs, apps: b.apps, audio: Math.round(b.audio), call: Math.round(b.call), sites });
+      tabs: b.tabs, apps: b.apps, audio: Math.round(b.audio), call: Math.round(b.call), sites,
+      typed: b.typed, keys: b.keys, scroll: b.scroll, wheel: b.wheel, clicks: b.clicks, move: b.move });
   }
   for (const [day, rows] of byDay) {
     const rec = day === (await ensureToday()).day ? today : (histCache.get(day) || await loadDay(day));
@@ -638,6 +639,16 @@ async function actFlush(curK) {
   }
   renderHistory();
 }
+// typing and scrolling: plain counts sent by activity.js from every web page, about every 5 seconds
+const COUNTS = ['typed', 'keys', 'scroll', 'wheel', 'clicks', 'move'];
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (!msg?.counts || sender.id !== chrome.runtime.id) return;
+  const b = actBucket(Math.floor(Date.now() / 60000));
+  for (const key of COUNTS) b[key] += Math.max(0, Math.min(1e6, Math.round(+msg.counts[key] || 0)));
+});
+// what a minute was mostly: typing, scrolling (reading) or neither
+const minuteKind = a => (a.typed || 0) >= 15 ? 'typing' : (a.scroll || 0) >= 400 || (a.wheel || 0) >= 6 || (a.keys || 0) >= 8 ? 'scrolling' : null;
+
 // switches are counted as they happen
 chrome.tabs.onActivated.addListener(() => { actBucket(Math.floor(Date.now() / 60000)).tabs++; actTick(); });
 chrome.tabs.onUpdated.addListener((id, ch, tab) => { if (tab.active && (ch.url || ch.audible != null)) actTick(); });
@@ -855,7 +866,11 @@ function dayActivity(rec) {
   const hours = tot.active / 3600;
   const rows = [...sites].filter(([, e]) => e.sec >= 60).sort((a, b) => b[1].sec - a[1].sec).slice(0, 12)
     .map(([s, e]) => `<tr><td>${s.replace(/[<>&]/g, '')}</td><td>${m(e.sec)}</td><td>${e.hrs.length ? Math.round(median(e.hrs)) + ' bpm' : '—'}</td></tr>`).join('');
-  return `<p class="note">Active ${m(tot.active)} · in Chrome ${m(tot.chrome)} · other programs ${m(tot.other)}${tot.call >= 60 ? ` · calls ${m(tot.call)}` : ''}${tot.audio >= 60 ? ` · sound playing ${m(tot.audio)}` : ''}${hours >= 0.25 ? ` · ${Math.round(tot.tabs / hours)} tab switches and ${Math.round(tot.apps / hours)} switches in or out of Chrome an hour` : ''}</p>
+  const kinds = { typing: [], scrolling: [] }, kindMin = { typing: 0, scrolling: 0 };
+  for (const a of act) { const kd = minuteKind(a); if (kd) { kindMin[kd]++; if (hr.has(a.k)) kinds[kd].push(hr.get(a.k)); } }
+  const kindLine = kindMin.typing + kindMin.scrolling
+    ? `<p class="note">Typing ${dur(kindMin.typing)}${kinds.typing.length ? ` (median ${Math.round(median(kinds.typing))} bpm)` : ''} · scrolling or reading ${dur(kindMin.scrolling)}${kinds.scrolling.length ? ` (median ${Math.round(median(kinds.scrolling))} bpm)` : ''}, in web pages</p>` : '';
+  return `${kindLine}<p class="note">Active ${m(tot.active)} · in Chrome ${m(tot.chrome)} · other programs ${m(tot.other)}${tot.call >= 60 ? ` · calls ${m(tot.call)}` : ''}${tot.audio >= 60 ? ` · sound playing ${m(tot.audio)}` : ''}${hours >= 0.25 ? ` · ${Math.round(tot.tabs / hours)} tab switches and ${Math.round(tot.apps / hours)} switches in or out of Chrome an hour` : ''}</p>
     ${rows ? `<div class="tablewrap"><table><thead><tr><th>Site</th><th>Time</th><th>Median heart rate</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}`;
 }
 
@@ -890,7 +905,7 @@ async function exportAll() {
 // every minute in the chosen range, for a spreadsheet
 function downloadCSV() {
   const rows = [['day', 'time', 'heart_rate', 'readings', 'baseline_hr', 'baseline_variability', 'variability_5min', 'suggestion',
-    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s']];
+    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind']];
   for (const day of inRange()) {
     const rec = histCache.get(day);
     const vars = new Map(rec.vars), alerts = new Map(rec.alerts.map(a => [Math.floor(a.t / 60000), a]));
@@ -899,7 +914,8 @@ function downloadCSV() {
       const t = new Date(k * 60000), a = alerts.get(k), base = baseAt(rec, k), x = acts.get(k);
       rows.push([day, t.toTimeString().slice(0, 5), bpm, n, base?.hr ?? '', base?.v ?? '', vars.get(k) ?? '',
         a ? `${a.type}${a.opened ? ' (opened)' : a.snoozed ? ' (not now)' : ''}` : '',
-        x?.active ?? '', x?.chrome ?? '', x?.other ?? '', x ? topSite(x) ?? '' : '', x?.tabs ?? '', x?.apps ?? '', x?.audio ?? '', x?.call ?? '']);
+        x?.active ?? '', x?.chrome ?? '', x?.other ?? '', x ? topSite(x) ?? '' : '', x?.tabs ?? '', x?.apps ?? '', x?.audio ?? '', x?.call ?? '',
+        x?.typed ?? '', x?.keys ?? '', x?.scroll ?? '', x?.wheel ?? '', x?.clicks ?? '', x?.move ?? '', x ? minuteKind(x) ?? '' : '']);
     }
   }
   const blob = new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
