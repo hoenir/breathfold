@@ -728,7 +728,8 @@ setTimeout(() => awSync(true), 10000);   // after the start-up has loaded today
 // sleep (times, minutes asleep and awake, stages), naps, steps, resting heart rate and daily HRV, and stores
 // them in the day record as `fit`. The last 3 days are fetched again each time, as late syncs fill them in.
 const GH = 'https://health.googleapis.com/v4/users/me/';
-const GH_SCOPES = ['sleep', 'activity_and_fitness', 'health_metrics_and_measurements'].map(x => `https://www.googleapis.com/auth/googlehealth.${x}.readonly`);
+const GH_SCOPES = ['sleep', 'activity_and_fitness', 'health_metrics_and_measurements'].map(x => `https://www.googleapis.com/auth/googlehealth.${x}.readonly`)
+  .concat('https://www.googleapis.com/auth/calendar.events.readonly');   // calendar: times and who else, never titles
 let fit = { clientId: '', clientSecret: '', refresh: '', access: '', expires: 0 }, fitStatus = '', fitBusy = false;
 const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const fitSave = () => store.set({ fitbitAuth: fit });
@@ -848,8 +849,9 @@ async function fitSync(force) {
       rec.fit = { ...(rec.fit || {}), ...vals, fetched: Date.now() };
       await saveDay(rec);
     }
+    const calMsg = await calSync(from, todayK);
     await store.set({ fitLast: Date.now(), fitFrom: dayKey(Date.now() - 3 * 86400e3) });
-    fitShow(`Connected · ${got.size} day${got.size === 1 ? '' : 's'} updated at ${clock(Date.now())}`);
+    fitShow(`Connected · ${got.size} day${got.size === 1 ? '' : 's'} updated at ${clock(Date.now())}${calMsg}`);
     renderHistory();
   } catch (e) {
     fitShow(e.reason === 'ACCOUNT_NOT_LINKED' ? 'Google says your account isn\'t linked yet: sign in to the Google Health app on your phone with this Google account, then press Fetch now.'
@@ -857,6 +859,62 @@ async function fitSync(force) {
       : 'Fetch failed: ' + e.message);
   } finally { fitBusy = false; }
 }
+// ---- calendar (primary Google Calendar): for each day, its timed events with only what matters here: start,
+// end, how many other people, your answer, whether it has a video link, and whether it blocks time. Titles,
+// descriptions and names are never fetched. Stored in the day record as `cal`, replaced whole on each fetch so
+// moved or cancelled events don't linger.
+async function calSync(from, todayK) {
+  try {
+    const t0 = new Date(from + 'T00:00'), t1 = new Date(Date.parse(todayK + 'T00:00') + 2 * 86400e3);
+    const fields = 'items(status,start,end,transparency,eventType,hangoutLink,attendees(self,responseStatus,resource),conferenceData(entryPoints(entryPointType))),nextPageToken';
+    const items = [];
+    let token = '';
+    do {
+      const q = new URLSearchParams({ timeMin: t0.toISOString(), timeMax: t1.toISOString(), singleEvents: 'true', orderBy: 'startTime', maxResults: '2500', fields });
+      if (token) q.set('pageToken', token);
+      const r = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?' + q, { headers: { Authorization: 'Bearer ' + await fitAccess() } });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { const e = new Error(j.error?.message || 'Calendar ' + r.status); e.status = r.status; throw e; }
+      items.push(...(j.items || [])); token = j.nextPageToken;
+    } while (token);
+    const byDay = new Map();
+    for (let d = from; d <= todayK; d = dayKey(Date.parse(d + 'T12:00') + 86400e3 + 5 * 3600e3)) byDay.set(d, []);
+    for (const ev of items) {
+      if (ev.status === 'cancelled' || !ev.start?.dateTime) continue;        // all-day events don't take time
+      const me = (ev.attendees || []).find(a => a.self);
+      const ent = { start: Date.parse(ev.start.dateTime), end: Date.parse(ev.end.dateTime),
+        others: (ev.attendees || []).filter(a => !a.self && !a.resource).length, response: me?.responseStatus || 'organizer',
+        video: !!(ev.hangoutLink || ev.conferenceData?.entryPoints?.some(x => x.entryPointType === 'video')),
+        busy: ev.transparency !== 'transparent', kind: ev.eventType || 'default' };
+      const d = dayKey(ent.start);
+      if (byDay.has(d)) byDay.get(d).push(ent);
+    }
+    for (const [day, list] of byDay) {
+      const rec = day === (await ensureToday()).day ? today : (histCache.get(day) || await loadDay(day));
+      if (!list.length && !rec.cal && !rec.min.length) continue;          // don't create empty days
+      rec.cal = list;
+      await saveDay(rec);
+    }
+    return ` · calendar ✓`;
+  } catch (e) {
+    return e.status === 403 ? ' · calendar not allowed yet: enable the Calendar API and press Connect again'
+      : ` · calendar failed: ${e.message}`;
+  }
+}
+// a meeting: someone else is in it and you didn't decline
+const isMeeting = e => e.others > 0 && e.response !== 'declined' && e.kind !== 'workingLocation' && e.kind !== 'outOfOffice';
+function dayCal(rec) {
+  const cal = rec.cal;
+  if (!cal?.length) return '';
+  const meet = cal.filter(isMeeting);
+  const minutes = new Set();
+  for (const e of meet) for (let k = Math.floor(e.start / 60000); k < Math.ceil(e.end / 60000); k++) minutes.add(k);
+  const hrs = rec.min.filter(m => minutes.has(m[0])).map(m => m[1]);
+  const other = rec.min.filter(m => !minutes.has(m[0])).map(m => m[1]);
+  if (!meet.length) return `<p class="note">Calendar: no meetings${cal.length ? ` (${cal.length} other event${cal.length > 1 ? 's' : ''})` : ''}</p>`;
+  return `<p class="note">Calendar: ${meet.length} meeting${meet.length > 1 ? 's' : ''}, ${dur(minutes.size)}${meet.some(e => e.video) ? `, ${meet.filter(e => e.video).length} with video` : ''}${hrs.length ? ` · median heart rate ${Math.round(median(hrs))} bpm in meetings${other.length ? `, ${Math.round(median(other))} outside` : ''}` : ''}</p>`;
+}
+
 function fitShow(msg) {
   if (msg != null) fitStatus = msg;
   if (!$('fit-status')) return;
@@ -979,7 +1037,7 @@ function inRange() {
   const cutoff = dayKey(Date.now() - (range - 1) * 86400e3);
   return [...histCache.keys()].sort().filter(d => {
     const r = histCache.get(d);
-    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length || r.act?.length || r.aw?.length || r.fit);
+    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length || r.act?.length || r.aw?.length || r.fit || r.cal?.length);
   });
 }
 
@@ -1008,7 +1066,7 @@ function renderHistory() {
   const rec = histCache.get(selDay);
   $('day-title').textContent = dayLabel(selDay, true);
   $('day-chart').innerHTML = dayDetailSVG(rec) || '<p class="note">No heart-rate data on this day.</p>';
-  $('day-act').innerHTML = dayFit(rec) + dayActivity(rec);
+  $('day-act').innerHTML = dayFit(rec) + dayCal(rec) + dayActivity(rec);
   document.querySelectorAll('#hist-rows tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.day === selDay));
 }
 
@@ -1160,7 +1218,7 @@ async function exportAll() {
 // every minute in the chosen range, for a spreadsheet
 function downloadCSV() {
   const rows = [['day', 'time', 'heart_rate', 'readings', 'baseline_hr', 'baseline_variability', 'variability_5min', 'suggestion',
-    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind', 'top_program', 'sleep_min_last_night', 'resting_hr_fitbit', 'hrv_fitbit_ms', 'steps_day']];
+    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind', 'top_program', 'sleep_min_last_night', 'resting_hr_fitbit', 'hrv_fitbit_ms', 'steps_day', 'in_meeting', 'meeting_people', 'meeting_video']];
   for (const day of inRange()) {
     const rec = histCache.get(day);
     const vars = new Map(rec.vars), alerts = new Map(rec.alerts.map(a => [Math.floor(a.t / 60000), a]));
@@ -1171,7 +1229,7 @@ function downloadCSV() {
         a ? `${a.type}${a.opened ? ' (opened)' : a.snoozed ? ' (not now)' : ''}` : '',
         x?.active ?? '', x?.chrome ?? '', x?.other ?? '', x ? topSite(x) ?? '' : '', x?.tabs ?? '', x?.apps ?? '', x?.audio ?? '', x?.call ?? '',
         x?.typed ?? '', x?.keys ?? '', x?.scroll ?? '', x?.wheel ?? '', x?.clicks ?? '', x?.move ?? '', x ? minuteKind(x) ?? '' : '', aws.has(k) ? topApp(aws.get(k)) ?? '' : '',
-        rec.fit?.sleep?.asleep ?? '', rec.fit?.rhr ?? '', rec.fit?.hrv?.avg ?? '', rec.fit?.steps ?? '']);
+        rec.fit?.sleep?.asleep ?? '', rec.fit?.rhr ?? '', rec.fit?.hrv?.avg ?? '', rec.fit?.steps ?? '', ...(m => m ? [1, m.others, m.video ? 1 : 0] : [0, '', ''])((rec.cal || []).find(e => isMeeting(e) && e.start < (k + 1) * 60000 && e.end > k * 60000))]);
     }
   }
   const blob = new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
