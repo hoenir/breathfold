@@ -7,6 +7,8 @@ const HR_WIN = 2 * 60 * 1000;        // "now" heart rate: mean of the last 2 min
 const VAR_WIN = 3 * 60 * 1000;       // "now" variability: the last 3 minutes
 const KEEP = 20 * 60 * 1000;
 const COOLDOWN = 30 * 60 * 1000;     // at most one suggestion per half hour
+const SETTLE_MS = 4 * 60 * 1000;     // back from a break: walking raises heart rate, so no suggestions for this long
+const INPUT_S = 60;                  // and none unless you've touched the keyboard or mouse within this many seconds
 const PAUSE = 2 * 60 * 60 * 1000;
 const AWAY_MS = 5 * 60 * 1000;       // back after this long away: a new baseline
 const REFRESH_MS = 2 * 60 * 60 * 1000;   // a baseline this old is renewed
@@ -30,6 +32,8 @@ let today = null;                    // this day's record: { day, bases: [], ale
 let curMin = null;                   // the minute being collected: { k, sum, n }
 let userActive = true;
 let awaySince = null;                // when you left the computer (idle or locked), while away
+let backAt = 0;                      // when you last came back to it
+let lastHeld = 0;
 
 const mean = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : null;
 const sd = a => { const m = mean(a); return a.length > 1 ? Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1)) : null; };
@@ -266,6 +270,7 @@ async function onIdleState(st) {
   }
   userActive = true;
   const away = awaySince; awaySince = null;
+  if (away != null) backAt = now;
   if (guideOpen) guideSeen = now;          // sitting still with the breathing guide isn't being away
   if (away != null && now - away >= settings.checkinAway * 60000 && guideSeen < away) offerCheckin('back');
   if (away != null && now - away >= AWAY_MS && guideSeen < away && baseline?.done && baseline.end <= away && baseline.day === dayKey(now)) await startBaseline('back');
@@ -308,6 +313,18 @@ async function evaluate() {
   const { snoozeUntil: snooze = 0 } = await store.get('snoozeUntil');
   if (now < snooze || now - lastAlert < COOLDOWN || !userActive || guideOpen) return;   // no point notifying an empty desk, or someone already breathing
   if (!cur.hrHigh && !cur.varLow) return;
+  // probably movement, not stress: just back from a break, or no input lately (getting up, walking off before
+  // Chrome notices you're away). Held, not dropped: if it's still high once you're settled, it comes then.
+  const held = now - backAt < SETTLE_MS ? 'back from a break' : await chrome.idle.queryState(INPUT_S) !== 'active' ? 'no input' : null;
+  if (held) {
+    if (now - lastHeld > 10 * 60 * 1000) {     // noted once per episode, to see later how often this happens
+      lastHeld = now;
+      const rec = await ensureToday();
+      (rec.held ||= []).push({ t: now, type: cur.hrHigh ? 'hr' : 'var', hr: cur.hr == null ? null : +cur.hr.toFixed(1), why: held });
+      await saveDay(rec);
+    }
+    return;
+  }
   lastAlert = now;
   const why = cur.hrHigh
     ? `Heart rate ${Math.round(cur.hr)} bpm, ${Math.round(cur.hr - baseline.hr)} above your baseline of ${Math.round(baseline.hr)}.`
