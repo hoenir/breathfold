@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Breathfold Monitor",
-  "version": "0.12.2",
+  "version": "0.12.3",
   "description": "Watches your heart rate from a Bluetooth band and suggests a Breathfold session when it rises above your baseline.",
   "icons": {
     "16": "icon-16.png",

@@ -1369,21 +1369,28 @@ function fitCharts() {
     <div class="charttitle">Activity${steps.length ? ` · typical day ${Math.round(median(steps)).toLocaleString()} steps` : ''}${workouts ? ` · ${workouts} workout${workouts > 1 ? 's' : ''}` : ''}</div>${activitySVG(days, fits)}
     <div class="legend"><span><i style="background:rgba(228,236,230,0.4);height:8px;width:8px"></i>steps</span><span><i style="background:#9fd4c4;height:8px;width:8px"></i>${fits.some(f => f?.azm != null) ? 'active zone minutes' : 'workout minutes'}</span><span><i style="background:#e8a08f;height:8px;width:8px;border-radius:50%"></i>workout</span></div>`;
 }
-// each night as a bar on the clock, 20:00 to 12:00, coloured by sleep stage, with the hours asleep below
+// each night as a bar on the clock, coloured by sleep stage, with the hours asleep below. The clock window fits
+// the nights shown (an hour either side, whole even hours, at least 12 hours), so late nights and late mornings fit.
 function sleepSVG(days, fits) {
-  const W = 600, H = 210, pl = 38, pr = 8, pt = 8, pb = 30, n = days.length, span = 16 * 60;
+  const W = 600, H = 210, pl = 38, pr = 8, pt = 8, pb = 30, n = days.length;
   const cw = (W - pl - pr) / n, bw = Math.max(2, Math.min(18, cw * 0.62));
-  const Y = m => pt + Math.min(span, Math.max(0, m)) / span * (H - pt - pb);
-  const grid = [], bars = [];
-  for (let h = 0; h <= 16; h += 2) {
-    const y = Y(h * 60);
-    grid.push(`<line x1="${pl}" x2="${W - pr}" y1="${y}" y2="${y}" stroke="rgba(228,236,230,${h % 4 ? 0.04 : 0.08})"/>`);
-    if (h % 4 === 0) grid.push(svgText(pl - 5, y + 3, 'end', `${String((20 + h) % 24).padStart(2, '0')}:00`));
+  // minutes from 20:00 the evening before each day
+  const rel = (d, t) => (t - (Date.parse(d + 'T00:00') - 4 * 3600e3)) / 60000;
+  const ms = days.flatMap((d, i) => { const sl = fits[i]?.sleep; return sl?.start ? [rel(d, sl.start), rel(d, sl.end)] : []; });
+  let lo = ms.length ? Math.floor((Math.min(...ms) - 60) / 120) * 120 : 0, hi = ms.length ? Math.ceil((Math.max(...ms) + 60) / 120) * 120 : 16 * 60;
+  if (hi - lo < 12 * 60) { const mid = (lo + hi) / 2; lo = Math.floor((mid - 6 * 60) / 120) * 120; hi = lo + 12 * 60; }
+  const span = hi - lo;
+  const Y = m => pt + Math.min(span, Math.max(0, m - lo)) / span * (H - pt - pb);
+  const grid = [], bars = [], every = span > 16 * 60 ? 240 : 120;
+  for (let m = lo; m <= hi; m += 60) {
+    const y = Y(m), lab = (m - lo) % every === 0;
+    grid.push(`<line x1="${pl}" x2="${W - pr}" y1="${y}" y2="${y}" stroke="rgba(228,236,230,${lab ? 0.08 : 0.035})"/>`);
+    if (lab) grid.push(svgText(pl - 5, y + 3, 'end', `${String(((20 * 60 + m) / 60 % 24 + 24) % 24).padStart(2, '0')}:00`));
   }
   const avg = [];
   days.forEach((d, i) => {
     const sl = fits[i]?.sleep; if (!sl?.start) return;
-    const ref = Date.parse(d + 'T00:00') - 4 * 3600e3, x = pl + i * cw + (cw - bw) / 2, M = t => (t - ref) / 60000;
+    const x = pl + i * cw + (cw - bw) / 2, M = t => rel(d, t);
     const st = sl.stages || {}, tip = `${dayLabel(d, true)}: ${sl.asleep != null ? dur(sl.asleep) + ' asleep, ' : ''}${clock(sl.start)}–${clock(sl.end)}${['deep', 'rem', 'light', 'awake'].filter(k => st[k] != null).map(k => `, ${STAGE[k][1]} ${dur(st[k])}`).join('')}`;
     const segs = sl.detail?.length ? sl.detail : [[sl.start, sl.end, 'light']];
     bars.push(`<g><title>${tip}</title>${segs.map(([a, z, k]) => {
