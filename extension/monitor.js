@@ -722,6 +722,165 @@ function renderAw() {
 setInterval(() => awSync(), 15000);
 setTimeout(() => awSync(true), 10000);   // after the start-up has loaded today
 
+// ---- Fitbit, through the Google Health API (the old Fitbit Web API was switched off in November 2026).
+// You register your own OAuth client in Google Cloud and paste its ID and secret here; they and the tokens stay
+// in this browser and are left out of the JSON export. Every few hours the monitor fetches, per day: the main
+// sleep (times, minutes asleep and awake, stages), naps, steps, resting heart rate and daily HRV, and stores
+// them in the day record as `fit`. The last 3 days are fetched again each time, as late syncs fill them in.
+const GH = 'https://health.googleapis.com/v4/users/me/';
+const GH_SCOPES = ['sleep', 'activity_and_fitness', 'health_metrics_and_measurements'].map(x => `https://www.googleapis.com/auth/googlehealth.${x}.readonly`);
+let fit = { clientId: '', clientSecret: '', refresh: '', access: '', expires: 0 }, fitStatus = '', fitBusy = false;
+const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const fitSave = () => store.set({ fitbitAuth: fit });
+async function fitConnect() {
+  fit.clientId = $('fit-id').value.trim(); fit.clientSecret = $('fit-secret').value.trim();
+  if (!fit.clientId || !fit.clientSecret) return fitShow('Paste the client ID and secret first.');
+  await fitSave();
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const state = b64url(crypto.getRandomValues(new Uint8Array(12))), redirect = chrome.identity.getRedirectURL();
+  const url = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+    client_id: fit.clientId, redirect_uri: redirect, response_type: 'code', access_type: 'offline', prompt: 'consent',
+    scope: GH_SCOPES.join(' '), code_challenge: challenge, code_challenge_method: 'S256', state });
+  try {
+    const back = new URL(await chrome.identity.launchWebAuthFlow({ url, interactive: true }));
+    const q = back.searchParams;
+    if (q.get('error') || q.get('state') !== state || !q.get('code')) throw new Error(q.get('error') || 'no code returned');
+    const tok = await fitTokenCall({ code: q.get('code'), redirect_uri: redirect, grant_type: 'authorization_code', code_verifier: verifier });
+    Object.assign(fit, { access: tok.access_token, expires: Date.now() + (tok.expires_in - 60) * 1000, refresh: tok.refresh_token || fit.refresh });
+    await fitSave();
+    fitShow('Connected. Fetching…');
+    fitSync(true);
+  } catch (e) { fitShow('Could not connect: ' + e.message); }
+}
+async function fitTokenCall(params) {
+  const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: fit.clientId, client_secret: fit.clientSecret, ...params }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { const err = new Error(j.error_description || j.error || 'token error ' + r.status); err.code = j.error; throw err; }
+  return j;
+}
+async function fitAccess() {
+  if (fit.access && Date.now() < fit.expires) return fit.access;
+  if (!fit.refresh) throw Object.assign(new Error('not connected'), { code: 'none' });
+  const tok = await fitTokenCall({ refresh_token: fit.refresh, grant_type: 'refresh_token' });
+  Object.assign(fit, { access: tok.access_token, expires: Date.now() + (tok.expires_in - 60) * 1000 });
+  await fitSave();
+  return fit.access;
+}
+async function ghCall(path, body) {
+  for (let attempt = 0; ; attempt++) {
+    const r = await fetch(GH + path, { method: body ? 'POST' : 'GET',
+      headers: { Authorization: 'Bearer ' + await fitAccess(), Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined });
+    if (r.status === 401 && !attempt) { fit.expires = 0; continue; }
+    if ((r.status === 429 || r.status >= 500) && attempt < 3) { await sleep(2000 * 2 ** attempt + Math.random() * 1000); continue; }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { const err = new Error(j.error?.message || 'Google Health ' + r.status); err.reason = j.error?.details?.find(d => d.reason)?.reason; err.status = r.status; throw err; }
+    return j;
+  }
+}
+async function ghPages(path) {                // every page of a list
+  const out = [];
+  let token = '';
+  do {
+    const j = await ghCall(path + (token ? '&pageToken=' + encodeURIComponent(token) : ''));
+    out.push(...(j.dataPoints || []));
+    token = j.nextPageToken;
+  } while (token);
+  return out;
+}
+// a Daily type, filtered from a date where Google accepts that, otherwise all of it
+async function ghDaily(type, field, from) {
+  try { return await ghPages(`dataTypes/${type}/dataPoints?pageSize=1000&filter=${encodeURIComponent(`${field}.date >= "${from}"`)}`); }
+  catch (e) { if (e.status !== 400) throw e; return ghPages(`dataTypes/${type}/dataPoints?pageSize=1000`); }
+}
+const ymd = d => d && `${d.year}-${String(d.month).padStart(2, '0')}-${String(d.day).padStart(2, '0')}`;
+const num = v => v == null || v === '' ? null : +v;
+async function fitSync(force) {
+  if (fitBusy || !fit.refresh) return;
+  const { fitLast = 0, fitFrom } = await store.get(['fitLast', 'fitFrom']);
+  if (!force && Date.now() - fitLast < 3 * 3600e3) return;
+  fitBusy = true;
+  try {
+    const todayK = dayKey(Date.now());
+    let from = fitFrom;                      // first time: back to the monitor's first day (at most a year)
+    if (!from) { const { days = [] } = await store.get('days'); from = days[0] || todayK; from = from < dayKey(Date.now() - 365 * 86400e3) ? dayKey(Date.now() - 365 * 86400e3) : from; }
+    const got = new Map(), put = (day, key, val) => { if (day && day >= from) { const o = got.get(day) || got.set(day, {}).get(day); o[key] = val; } };
+    // sleep: each session goes to the day it ended on; the main one is "the night", the rest are naps
+    const sleeps = await ghPages(`dataTypes/sleep/dataPoints:reconcile?pageSize=25&dataSourceFamily=${encodeURIComponent('users/me/dataSourceFamilies/google-wearables')}&filter=${encodeURIComponent(`sleep.interval.civil_end_time >= "${from}"`)}`);
+    const byDay = new Map();
+    for (const p of sleeps) {
+      const sl = p.sleep; if (!sl?.interval) continue;
+      const start = Date.parse(sl.interval.startTime), end = Date.parse(sl.interval.endTime), sm = sl.summary || {};
+      const st = Object.fromEntries((sm.stagesSummary || []).map(x => [String(x.type).toLowerCase(), num(x.minutes)]));
+      const one = { start, end, main: !!sl.metadata?.main, type: sl.type, asleep: num(sm.minutesAsleep), awake: num(sm.minutesAwake),
+        inBed: num(sm.minutesInSleepPeriod), toFallAsleep: num(sm.minutesToFallAsleep), stages: st,
+        efficiency: num(sm.minutesAsleep) && num(sm.minutesInSleepPeriod) ? Math.round(num(sm.minutesAsleep) / num(sm.minutesInSleepPeriod) * 100) : null,
+        detail: (sl.stages || []).map(x => [Date.parse(x.startTime), Date.parse(x.endTime), String(x.type).toLowerCase()]) };
+      const d = dayKey(end); (byDay.get(d) || byDay.set(d, []).get(d)).push(one);
+    }
+    for (const [d, list] of byDay) {
+      const night = list.find(x => x.main) || list.reduce((a, b) => (b.asleep || 0) > (a.asleep || 0) ? b : a);
+      put(d, 'sleep', night);
+      const naps = list.filter(x => x !== night);
+      put(d, 'naps', naps.length ? naps.map(({ detail, ...x }) => x) : []);
+    }
+    // steps: daily totals, 90 days per request
+    for (let a = from; a <= todayK;) {
+      const aD = new Date(a + 'T12:00'), zD = new Date(Math.min(aD.getTime() + 89 * 86400e3, Date.parse(todayK + 'T12:00')) + 86400e3);
+      const civ = d => ({ date: { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() }, time: { hours: 0, minutes: 0, seconds: 0, nanos: 0 } });
+      const j = await ghCall('dataTypes/steps/dataPoints:dailyRollUp', { range: { start: civ(aD), end: civ(zD) }, windowSizeDays: 1,
+        dataSourceFamily: 'users/me/dataSourceFamilies/google-sources' });
+      for (const r of j.rollupDataPoints || []) put(ymd(r.civilStartTime?.date), 'steps', num(r.steps?.countSum));
+      a = dayKey(zD.getTime() + 5 * 3600e3);
+    }
+    for (const p of await ghDaily('daily-resting-heart-rate', 'daily_resting_heart_rate', from)) {
+      const x = p.dailyRestingHeartRate; if (x) put(ymd(x.date), 'rhr', num(x.beatsPerMinute));
+    }
+    for (const p of await ghDaily('daily-heart-rate-variability', 'daily_heart_rate_variability', from)) {
+      const x = p.dailyHeartRateVariability;
+      if (x) put(ymd(x.date), 'hrv', { avg: num(x.averageHeartRateVariabilityMilliseconds), deepRmssd: num(x.deepSleepRootMeanSquareOfSuccessiveDifferencesMilliseconds),
+        nonRemHr: num(x.nonRemHeartRateBeatsPerMinute), entropy: num(x.entropy) });
+    }
+    for (const [day, vals] of got) {
+      const rec = day === (await ensureToday()).day ? today : (histCache.get(day) || await loadDay(day));
+      rec.fit = { ...(rec.fit || {}), ...vals, fetched: Date.now() };
+      await saveDay(rec);
+    }
+    await store.set({ fitLast: Date.now(), fitFrom: dayKey(Date.now() - 3 * 86400e3) });
+    fitShow(`Connected · ${got.size} day${got.size === 1 ? '' : 's'} updated at ${clock(Date.now())}`);
+    renderHistory();
+  } catch (e) {
+    fitShow(e.reason === 'ACCOUNT_NOT_LINKED' ? 'Google says your account isn\'t linked yet: sign in to the Google Health app on your phone with this Google account, then press Fetch now.'
+      : e.code === 'invalid_grant' ? 'The sign-in has expired (in Testing mode Google ends it after 7 days). Press Connect again.'
+      : 'Fetch failed: ' + e.message);
+  } finally { fitBusy = false; }
+}
+function fitShow(msg) {
+  if (msg != null) fitStatus = msg;
+  if (!$('fit-status')) return;
+  $('fit-status').textContent = fitStatus || (fit.refresh ? 'Connected' : 'Not connected');
+  $('fit-redirect').textContent = chrome.identity?.getRedirectURL?.() || '';
+  $('fit-sync').hidden = $('fit-off').hidden = !fit.refresh;
+  $('fit-setup').open = !fit.refresh;
+}
+async function fitInit() {
+  const { fitbitAuth } = await store.get('fitbitAuth');
+  if (fitbitAuth) fit = { ...fit, ...fitbitAuth };
+  $('fit-id').value = fit.clientId; $('fit-secret').value = fit.clientSecret;
+  fitShow();
+  $('fit-connect').addEventListener('click', fitConnect);
+  $('fit-sync').addEventListener('click', () => fitSync(true));
+  $('fit-off').addEventListener('click', async () => {
+    if (fit.refresh) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(fit.refresh), { method: 'POST' }).catch(() => {});
+    Object.assign(fit, { refresh: '', access: '', expires: 0 }); await fitSave(); fitShow('Disconnected. The data already fetched stays.');
+  });
+  setTimeout(() => fitSync(), 20000);
+  setInterval(() => fitSync(), 15 * 60 * 1000);
+}
+fitInit();
+
 // ---- controls
 for (const id of ['hrDelta', 'varPct']) {
   $(id).addEventListener('input', () => { settings[id] = +$(id).value; store.set({ settings }); guideBaseline(); render(baseline?.done ? current() : null); });
@@ -811,6 +970,7 @@ function daySummary(rec) {
     day: rec.day, base, med: median(rec.min.map(m => m[1])), mins: rec.min.length,
     over: base == null ? null : rec.min.filter(m => m[1] >= baseAt(rec, m[0]).hr + settings.hrDelta).length,
     alerts: rec.alerts.length, opened: rec.alerts.filter(a => a.opened).length,
+    sleep: rec.fit?.sleep?.asleep ?? null, rhr: rec.fit?.rhr ?? null, steps: rec.fit?.steps ?? null,
   };
 }
 
@@ -819,7 +979,7 @@ function inRange() {
   const cutoff = dayKey(Date.now() - (range - 1) * 86400e3);
   return [...histCache.keys()].sort().filter(d => {
     const r = histCache.get(d);
-    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length || r.act?.length || r.aw?.length);
+    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length || r.act?.length || r.aw?.length || r.fit);
   });
 }
 
@@ -840,21 +1000,22 @@ function renderHistory() {
     <td>${s.med != null ? Math.round(s.med) + ' bpm' : '—'}</td>
     <td>${s.mins ? dur(s.mins) : '—'}</td>
     <td>${s.over == null ? '—' : s.over ? dur(s.over) : '0'}</td>
-    <td>${s.alerts ? `${s.alerts}${s.opened ? ` · ${s.opened} opened` : ''}` : '—'}</td></tr>`).join('');
+    <td>${s.alerts ? `${s.alerts}${s.opened ? ` · ${s.opened} opened` : ''}` : '—'}</td>
+    <td>${s.sleep != null ? dur(s.sleep) : '—'}</td><td>${s.rhr != null ? s.rhr + ' bpm' : '—'}</td><td>${s.steps != null ? s.steps.toLocaleString() : '—'}</td></tr>`).join('');
 
   renderRecoveries();
   if (!selDay || !histCache.has(selDay)) selDay = days[days.length - 1];
   const rec = histCache.get(selDay);
   $('day-title').textContent = dayLabel(selDay, true);
   $('day-chart').innerHTML = dayDetailSVG(rec) || '<p class="note">No heart-rate data on this day.</p>';
-  $('day-act').innerHTML = dayActivity(rec);
+  $('day-act').innerHTML = dayFit(rec) + dayActivity(rec);
   document.querySelectorAll('#hist-rows tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.day === selDay));
 }
 
 // each day: its baseline (glow) and its median heart rate while you were at the computer (ember)
 function trendSVG(sums) {
   const W = 600, H = 150, pl = 30, pr = 8, pt = 10, pb = 20;
-  const vals = sums.flatMap(s => [s.base?.hr, s.med]).filter(v => v != null);
+  const vals = sums.flatMap(s => [s.base?.hr, s.med, s.rhr]).filter(v => v != null);
   if (!vals.length) return '';
   const lo = Math.floor(Math.min(...vals) - 3), hi = Math.ceil(Math.max(...vals) + 3);
   const n = range, first = Date.parse(dayKey(Date.now() - (range - 1) * 86400e3) + 'T12:00');
@@ -871,7 +1032,7 @@ function trendSVG(sums) {
     <line x1="${pl}" x2="${W - pr}" y1="${Y(lo)}" y2="${Y(lo)}" stroke="rgba(228,236,230,0.08)"/>
     ${svgText(pl - 5, Y(hi) + 4, 'end', hi)}${svgText(pl - 5, Y(lo) + 4, 'end', lo)}
     ${ticks.map(d => svgText(X(d), H - 5, 'middle', dayLabel(d))).join('')}
-    ${series(s => s.med, '#e8a08f', true)}${series(s => s.base?.hr, '#9fd4c4')}
+    ${series(s => s.rhr, 'rgba(228,236,230,0.6)', true)}${series(s => s.med, '#e8a08f', true)}${series(s => s.base?.hr, '#9fd4c4')}
   </svg>`;
 }
 
@@ -909,6 +1070,22 @@ function dayDetailSVG(rec) {
     ${svgText(pl - 5, Y(hi) + 4, 'end', hi)}${svgText(pl - 5, Y(lo) + 4, 'end', lo)}
     ${shade}${hourTicks.join('')}${ref}${marks}
     <path d="${d}" fill="none" stroke="#e8a08f" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
+}
+
+// the night before and the day, from Fitbit
+function dayFit(rec) {
+  const f = rec.fit;
+  if (!f) return '';
+  const bits = [], sl = f.sleep;
+  if (sl?.asleep != null) {
+    const st = sl.stages || {}, part = (k, l) => st[k] != null ? `${l} ${dur(st[k])}` : '';
+    bits.push(`Slept ${dur(sl.asleep)} (${clock(sl.start)}–${clock(sl.end)}${sl.efficiency != null ? `, ${sl.efficiency}% of the time in bed` : ''})${[part('deep', 'deep'), part('rem', 'REM'), part('awake', 'awake')].filter(Boolean).map(x => ' · ' + x).join('')}`);
+  }
+  if (f.naps?.length) bits.push(`${f.naps.length} nap${f.naps.length > 1 ? 's' : ''} (${dur(f.naps.reduce((n, x) => n + (x.asleep || 0), 0))})`);
+  if (f.rhr != null) bits.push(`resting heart rate ${f.rhr} bpm`);
+  if (f.hrv?.avg != null) bits.push(`HRV ${Math.round(f.hrv.avg)} ms`);
+  if (f.steps != null) bits.push(`${f.steps.toLocaleString()} steps`);
+  return bits.length ? `<p class="note">Fitbit: ${bits.join(' · ')}</p>` : '';
 }
 
 // the day's time by site, with the median heart rate in the minutes spent mostly on each
@@ -974,6 +1151,7 @@ function renderRecoveries() {
 async function exportAll() {
   await flushRaw();
   const all = await chrome.storage.local.get(null);
+  delete all.fitbitAuth;                       // client secret and tokens stay out of the file
   const blob = new Blob([JSON.stringify({ exported: new Date().toISOString(), format: 'breathfold-monitor-1', ...all })], { type: 'application/json' });
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: `breathfold-monitor-all-${dayKey(Date.now())}.json` });
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
@@ -982,7 +1160,7 @@ async function exportAll() {
 // every minute in the chosen range, for a spreadsheet
 function downloadCSV() {
   const rows = [['day', 'time', 'heart_rate', 'readings', 'baseline_hr', 'baseline_variability', 'variability_5min', 'suggestion',
-    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind', 'top_program']];
+    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind', 'top_program', 'sleep_min_last_night', 'resting_hr_fitbit', 'hrv_fitbit_ms', 'steps_day']];
   for (const day of inRange()) {
     const rec = histCache.get(day);
     const vars = new Map(rec.vars), alerts = new Map(rec.alerts.map(a => [Math.floor(a.t / 60000), a]));
@@ -992,7 +1170,8 @@ function downloadCSV() {
       rows.push([day, t.toTimeString().slice(0, 5), bpm, n, base?.hr ?? '', base?.v ?? '', vars.get(k) ?? '',
         a ? `${a.type}${a.opened ? ' (opened)' : a.snoozed ? ' (not now)' : ''}` : '',
         x?.active ?? '', x?.chrome ?? '', x?.other ?? '', x ? topSite(x) ?? '' : '', x?.tabs ?? '', x?.apps ?? '', x?.audio ?? '', x?.call ?? '',
-        x?.typed ?? '', x?.keys ?? '', x?.scroll ?? '', x?.wheel ?? '', x?.clicks ?? '', x?.move ?? '', x ? minuteKind(x) ?? '' : '', aws.has(k) ? topApp(aws.get(k)) ?? '' : '']);
+        x?.typed ?? '', x?.keys ?? '', x?.scroll ?? '', x?.wheel ?? '', x?.clicks ?? '', x?.move ?? '', x ? minuteKind(x) ?? '' : '', aws.has(k) ? topApp(aws.get(k)) ?? '' : '',
+        rec.fit?.sleep?.asleep ?? '', rec.fit?.rhr ?? '', rec.fit?.hrv?.avg ?? '', rec.fit?.steps ?? '']);
     }
   }
   const blob = new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });

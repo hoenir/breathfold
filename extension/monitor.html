@@ -50,6 +50,8 @@
   button:focus-visible, input:focus-visible { outline: 1px solid var(--glow); outline-offset: 2px; }
   .status { color: var(--dim); }
   .note a { color: var(--glow); }
+  input[type="text"], input[type="password"] { font: inherit; color: var(--moon); background: transparent; border: 1px solid var(--hair); border-radius: 6px; padding: 3px 6px; }
+  code { font-size: 0.75rem; color: var(--moon); word-break: break-all; }
   .note { color: var(--dim); font-size: 0.75rem; line-height: 1.6; margin: 0; }
   svg { width: 100%; height: auto; display: block; }
   ul.log { list-style: none; margin: 0; padding: 0; color: var(--dim); font-size: 0.75rem; }
@@ -141,6 +143,31 @@
     <p class="note" id="aw-status"></p>
   </section>
 
+  <section class="card" id="fitbit">
+    <div class="head"><h2>Fitbit</h2>
+      <button type="button" id="fit-sync" hidden>Fetch now</button>
+      <button type="button" id="fit-off" hidden>Disconnect</button>
+    </div>
+    <p class="note">Last night's sleep, steps, resting heart rate and HRV from your Fitbit, through the Google Health API. Fetched every few hours and kept with each day.</p>
+    <div class="status" id="fit-status"></div>
+    <details id="fit-setup">
+      <summary class="note" style="cursor:pointer">Setup (once)</summary>
+      <ol class="note" style="padding-left:18px;margin:8px 0">
+        <li>In <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud</a>, create a project (any name).</li>
+        <li>Enable the <a href="https://console.cloud.google.com/apis/library/health.googleapis.com" target="_blank" rel="noopener">Google Health API</a>.</li>
+        <li>Under <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noopener">Google Auth Platform</a>: set up the consent screen (External), add yourself as a test user, and on Data Access add the three Google Health scopes: sleep, activity and fitness, health metrics and measurements (read-only).</li>
+        <li>Create an OAuth client of type <b>Web application</b>, with this authorized redirect URI: <code id="fit-redirect"></code></li>
+        <li>Paste its client ID and secret below and press Connect.</li>
+      </ol>
+      <div class="pat" style="margin-bottom:8px">
+        <label>Client ID <input id="fit-id" type="text" style="width:22em" autocomplete="off"></label>
+        <label>Secret <input id="fit-secret" type="password" style="width:14em" autocomplete="off"></label>
+        <button type="button" id="fit-connect" class="primary">Connect</button>
+      </div>
+      <p class="note">The ID, secret and sign-in stay in this browser and are left out of the JSON export. In Testing mode Google ends the sign-in after 7 days, so you'd press Connect once a week. Publishing the app on the consent screen avoids that, if Google lets you without a review.</p>
+    </details>
+  </section>
+
   <section class="card" id="history">
     <div class="head">
       <h2>History</h2>
@@ -152,10 +179,10 @@
     </div>
     <p class="note" id="hist-empty">Each day is saved here minute by minute, along with its baseline and any suggestions.</p>
     <div id="hist-body" hidden>
-      <div class="legend"><span><i style="background:#9fd4c4"></i>baseline</span><span><i style="background:#e8a08f"></i>median while at the computer</span></div>
+      <div class="legend"><span><i style="background:#9fd4c4"></i>baseline</span><span><i style="background:#e8a08f"></i>median while at the computer</span><span><i style="background:rgba(228,236,230,0.6)"></i>Fitbit resting heart rate</span></div>
       <div id="trend"></div>
       <div class="tablewrap"><table>
-        <thead><tr><th>Day</th><th>Baseline</th><th>Variability</th><th>Median</th><th>Monitored</th><th>Above alert</th><th>Suggestions</th></tr></thead>
+        <thead><tr><th>Day</th><th>Baseline</th><th>Variability</th><th>Median</th><th>Monitored</th><th>Above alert</th><th>Suggestions</th><th>Sleep</th><th>Resting HR</th><th>Steps</th></tr></thead>
         <tbody id="hist-rows"></tbody>
       </table></div>
       <div class="daytitle" id="day-title"></div>
