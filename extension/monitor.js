@@ -257,6 +257,7 @@ async function checkBaseline(cur) {
 // idle, so time away counts only if it began after the last baseline was finished.
 async function onIdleState(st) {
   const now = Date.now();
+  setTimeout(actTick, 0);
   if (st !== 'active') {
     if (awaySince == null) awaySince = st === 'idle' ? now - IDLE_S * 1000 : now;
     userActive = false;
@@ -564,6 +565,90 @@ async function checkGuideRequest() {
 }
 chrome.storage.onChanged.addListener((ch, area) => { if (area === 'session' && ch.guide?.newValue) checkGuideRequest(); });
 
+// ---- where the time goes: each minute, how long Chrome had focus (while you were active or something played)
+// and on which sites, how long another program had it (site names only, never
+// full addresses), how long you were active at all, tab switches, switches in and out of Chrome, and whether
+// anything was playing sound or a video call was open. Kept per minute in the day record as `act`.
+// The state is looked at every second (and on every tab or window change); the time since the last look is
+// credited to what was seen then, so a throttled timer still adds up to the right totals.
+const CALLS = [/^meet\.google\.com\/[a-z]{3,}-[a-z]{3,}-[a-z]{3,}/, /^teams\.(microsoft|live)\.com\/.*(meetup-join|calling|meeting|v2)/,
+  /^([\w-]+\.)?zoom\.us\/(wc|j|s)\//, /^whereby\.com\/[\w-]+/, /^meet\.jit\.si\/[\w-]+/, /^app\.slack\.com\/huddle/];
+function siteOf(url) {
+  if (!url) return 'none';
+  if (url.startsWith(location.origin)) return 'breathfold-monitor';
+  try {
+    const u = new URL(url);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.hostname.replace(/^www\./, '');
+    if (u.protocol === 'chrome:' && u.hostname === 'newtab') return 'new tab';
+    return u.protocol.replace(':', '');          // chrome, file, chrome-extension, …
+  } catch (e) { return 'other'; }
+}
+const isCall = url => { if (!url) return false; const s = url.replace(/^https?:\/\/(www\.)?/, ''); return CALLS.some(r => r.test(s)); };
+let actSeen = null, actBusy = false, actAgain = false;
+const actBuckets = new Map();               // minute -> { k, chrome, active, tabs, apps, audio, call, sites }
+const actBucket = k => actBuckets.get(k) || actBuckets.set(k, { k, chrome: 0, active: 0, other: 0, tabs: 0, apps: 0, audio: 0, call: 0, sites: {} }).get(k);
+function actCredit(st, from, to) {
+  to = Math.min(to, from + 65000);           // a long gap (sleep, a frozen tab) isn't credited
+  for (let t = from; t < to;) {
+    const k = Math.floor(t / 60000), end = Math.min(to, (k + 1) * 60000), sec = (end - t) / 1000, b = actBucket(k);
+    if (st.active) b.active += sec;
+    if (st.active && !st.focused) b.other += sec;
+    // Chrome and site time count while you're active or something plays (a video); not while you're away
+    if (st.focused && (st.active || st.audio)) { b.chrome += sec; b.sites[st.site] = (b.sites[st.site] || 0) + sec; }
+    if (st.audio) b.audio += sec;
+    if (st.call) b.call += sec;
+    t = end;
+  }
+}
+async function actTick() {
+  if (actBusy) { actAgain = true; return; }
+  actBusy = true;
+  try {
+    do {
+      actAgain = false;
+      const now = Date.now();
+      const [win, tabs] = await Promise.all([chrome.windows.getLastFocused().catch(() => null), chrome.tabs.query({})]);
+      const focused = !!win?.focused;
+      const tab = focused ? tabs.find(t => t.active && t.windowId === win.id) : null;
+      const st = { t: now, focused, site: focused ? siteOf(tab?.url || tab?.pendingUrl) : null, active: userActive,
+        audio: tabs.some(t => t.audible), call: tabs.some(t => isCall(t.url)) };
+      if (actSeen) actCredit(actSeen, actSeen.t, now);
+      actSeen = st;
+      await actFlush(Math.floor(now / 60000));
+    } while (actAgain);
+  } catch (e) {} finally { actBusy = false; }
+}
+async function actFlush(curK) {
+  const done = [...actBuckets.keys()].filter(k => k < curK).sort((a, b) => a - b);
+  if (!done.length) return;
+  const byDay = new Map();
+  for (const k of done) {
+    const b = actBuckets.get(k); actBuckets.delete(k);
+    if (b.active < 1 && b.chrome < 1 && b.audio < 1 && b.call < 1) continue;   // nothing happened: not worth a row
+    const sites = {};
+    for (const [site, sec] of Object.entries(b.sites)) if (sec >= 1) sites[site] = Math.round(sec);
+    const day = dayKey(k * 60000);
+    (byDay.get(day) || byDay.set(day, []).get(day)).push({ k, chrome: Math.round(b.chrome), active: Math.round(b.active), other: Math.round(b.other),
+      tabs: b.tabs, apps: b.apps, audio: Math.round(b.audio), call: Math.round(b.call), sites });
+  }
+  for (const [day, rows] of byDay) {
+    const rec = day === (await ensureToday()).day ? today : (histCache.get(day) || await loadDay(day));
+    (rec.act ||= []).push(...rows);
+    await saveDay(rec);
+  }
+  renderHistory();
+}
+// switches are counted as they happen
+chrome.tabs.onActivated.addListener(() => { actBucket(Math.floor(Date.now() / 60000)).tabs++; actTick(); });
+chrome.tabs.onUpdated.addListener((id, ch, tab) => { if (tab.active && (ch.url || ch.audible != null)) actTick(); });
+chrome.windows.onFocusChanged.addListener(w => {
+  const inChrome = w !== chrome.windows.WINDOW_ID_NONE;
+  if (inChrome !== !!actSeen?.focused) actBucket(Math.floor(Date.now() / 60000)).apps++;
+  else if (inChrome) actBucket(Math.floor(Date.now() / 60000)).tabs++;      // from one Chrome window to another
+  actTick();
+});
+setInterval(actTick, 1000);
+
 // ---- controls
 for (const id of ['hrDelta', 'varPct']) {
   $(id).addEventListener('input', () => { settings[id] = +$(id).value; store.set({ settings }); guideBaseline(); render(baseline?.done ? current() : null); });
@@ -661,7 +746,7 @@ function inRange() {
   const cutoff = dayKey(Date.now() - (range - 1) * 86400e3);
   return [...histCache.keys()].sort().filter(d => {
     const r = histCache.get(d);
-    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length);
+    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length || r.act?.length);
   });
 }
 
@@ -689,6 +774,7 @@ function renderHistory() {
   const rec = histCache.get(selDay);
   $('day-title').textContent = dayLabel(selDay, true);
   $('day-chart').innerHTML = dayDetailSVG(rec) || '<p class="note">No heart-rate data on this day.</p>';
+  $('day-act').innerHTML = dayActivity(rec);
   document.querySelectorAll('#hist-rows tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.day === selDay));
 }
 
@@ -752,6 +838,27 @@ function dayDetailSVG(rec) {
     <path d="${d}" fill="none" stroke="#e8a08f" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
 }
 
+// the day's time by site, with the median heart rate in the minutes spent mostly on each
+const topSite = a => { let best = null, max = 0; for (const [s, v] of Object.entries(a.sites)) if (v > max) { max = v; best = s; } return max >= 30 ? best : null; };
+function dayActivity(rec) {
+  const act = rec.act || [];
+  if (!act.length) return '';
+  const hr = new Map(rec.min.map(m => [m[0], m[1]]));
+  const tot = { active: 0, chrome: 0, other: 0, audio: 0, call: 0, tabs: 0, apps: 0 }, sites = new Map();
+  for (const a of act) {
+    for (const key in tot) tot[key] += a[key] || 0;
+    for (const [s, v] of Object.entries(a.sites)) { const e = sites.get(s) || { sec: 0, hrs: [] }; e.sec += v; sites.set(s, e); }
+    const top = topSite(a);
+    if (top && hr.has(a.k)) sites.get(top).hrs.push(hr.get(a.k));
+  }
+  const m = sec => dur(Math.round(sec / 60));
+  const hours = tot.active / 3600;
+  const rows = [...sites].filter(([, e]) => e.sec >= 60).sort((a, b) => b[1].sec - a[1].sec).slice(0, 12)
+    .map(([s, e]) => `<tr><td>${s.replace(/[<>&]/g, '')}</td><td>${m(e.sec)}</td><td>${e.hrs.length ? Math.round(median(e.hrs)) + ' bpm' : '—'}</td></tr>`).join('');
+  return `<p class="note">Active ${m(tot.active)} · in Chrome ${m(tot.chrome)} · other programs ${m(tot.other)}${tot.call >= 60 ? ` · calls ${m(tot.call)}` : ''}${tot.audio >= 60 ? ` · sound playing ${m(tot.audio)}` : ''}${hours >= 0.25 ? ` · ${Math.round(tot.tabs / hours)} tab switches and ${Math.round(tot.apps / hours)} switches in or out of Chrome an hour` : ''}</p>
+    ${rows ? `<div class="tablewrap"><table><thead><tr><th>Site</th><th>Time</th><th>Median heart rate</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}`;
+}
+
 // recoveries: by pattern (how long until back in range), and the latest ones
 const mmss = sec => `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
 function renderRecoveries() {
@@ -782,14 +889,17 @@ async function exportAll() {
 
 // every minute in the chosen range, for a spreadsheet
 function downloadCSV() {
-  const rows = [['day', 'time', 'heart_rate', 'readings', 'baseline_hr', 'baseline_variability', 'variability_5min', 'suggestion']];
+  const rows = [['day', 'time', 'heart_rate', 'readings', 'baseline_hr', 'baseline_variability', 'variability_5min', 'suggestion',
+    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s']];
   for (const day of inRange()) {
     const rec = histCache.get(day);
     const vars = new Map(rec.vars), alerts = new Map(rec.alerts.map(a => [Math.floor(a.t / 60000), a]));
+    const acts = new Map((rec.act || []).map(a => [a.k, a]));
     for (const [k, bpm, n] of rec.min) {
-      const t = new Date(k * 60000), a = alerts.get(k), base = baseAt(rec, k);
+      const t = new Date(k * 60000), a = alerts.get(k), base = baseAt(rec, k), x = acts.get(k);
       rows.push([day, t.toTimeString().slice(0, 5), bpm, n, base?.hr ?? '', base?.v ?? '', vars.get(k) ?? '',
-        a ? `${a.type}${a.opened ? ' (opened)' : a.snoozed ? ' (not now)' : ''}` : '']);
+        a ? `${a.type}${a.opened ? ' (opened)' : a.snoozed ? ' (not now)' : ''}` : '',
+        x?.active ?? '', x?.chrome ?? '', x?.other ?? '', x ? topSite(x) ?? '' : '', x?.tabs ?? '', x?.apps ?? '', x?.audio ?? '', x?.call ?? '']);
     }
   }
   const blob = new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
