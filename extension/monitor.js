@@ -660,6 +660,68 @@ chrome.windows.onFocusChanged.addListener(w => {
 });
 setInterval(actTick, 1000);
 
+// ---- which Windows program had focus, read from ActivityWatch (a free time tracker that keeps its log on this
+// computer and answers on localhost:5600). Once a minute the monitor reads what its window watcher logged since
+// last time, clips it to whole minutes and stores seconds per program (names only, such as "WINWORD", never
+// window titles) in the day record as `aw`: [[minute, { program: seconds }]]. The first time it also reads back
+// to the first day the monitor has, so history it logged before is included.
+const AW = 'http://localhost:5600/api/0';
+let awStatus = 'unknown', awBusy = false, awLast = 0;
+const awGet = async path => { const r = await fetch(AW + path, { cache: 'no-store' }); if (!r.ok) throw new Error('ActivityWatch ' + r.status); return r.json(); };
+const awName = app => String(app || 'unknown').replace(/\.exe$/i, '').slice(0, 60);
+async function awSync(force) {
+  if (awBusy || (!force && Date.now() - awLast < 60000)) return;
+  awBusy = true; awLast = Date.now();
+  try {
+    const buckets = await awGet('/buckets/');
+    const id = Object.keys(buckets).find(b => b.startsWith('aw-watcher-window'));
+    if (!id) { awStatus = 'no-watcher'; return; }
+    awStatus = 'ok';
+    const end = (Math.floor(Date.now() / 60000) - 1) * 60000;        // a minute behind, so the watcher has logged it
+    let { awCursor: from } = await store.get('awCursor');
+    if (!from) { const { days = [] } = await store.get('days'); from = days.length ? Date.parse(days[0] + 'T00:00') : end - 86400e3; }
+    while (from < end) {
+      const to = Math.min(end, from + 6 * 3600e3);
+      const evs = await awGet(`/buckets/${encodeURIComponent(id)}/events?start=${new Date(from - 3600e3).toISOString()}&end=${new Date(to).toISOString()}&limit=100000`);
+      const mins = new Map();
+      for (const e of evs) {
+        const a = Math.max(Date.parse(e.timestamp), from), z = Math.min(Date.parse(e.timestamp) + (e.duration || 0) * 1000, to);
+        if (!(z > a)) continue;
+        const app = awName(e.data?.app);
+        for (let t = a; t < z;) {
+          const k = Math.floor(t / 60000), stop = Math.min(z, (k + 1) * 60000), m = mins.get(k) || mins.set(k, {}).get(k);
+          m[app] = (m[app] || 0) + (stop - t) / 1000; t = stop;
+        }
+      }
+      const byDay = new Map();
+      for (const [k, m] of [...mins].sort((x, y) => x[0] - y[0])) {
+        const row = {};
+        for (const [app, sec] of Object.entries(m)) if (sec >= 1) row[app] = Math.round(sec);
+        if (!Object.keys(row).length) continue;
+        const day = dayKey(k * 60000);
+        (byDay.get(day) || byDay.set(day, []).get(day)).push([k, row]);
+      }
+      for (const [day, rows] of byDay) {
+        const rec = day === (await ensureToday()).day ? today : (histCache.get(day) || await loadDay(day));
+        (rec.aw ||= []).push(...rows);
+        await saveDay(rec);
+      }
+      from = to;
+      await store.set({ awCursor: from });
+    }
+  } catch (e) { awStatus = 'off'; }
+  finally { awBusy = false; renderAw(); }
+}
+function renderAw() {
+  const el = $('aw-status');
+  if (!el) return;
+  el.innerHTML = awStatus === 'ok' ? 'Windows programs: read from ActivityWatch ✓'
+    : awStatus === 'no-watcher' ? 'ActivityWatch is running, but its window watcher isn\'t. Turn on aw-watcher-window in its tray menu.'
+    : 'To record which Windows program you\'re in, install <a href="https://activitywatch.net" target="_blank" rel="noopener">ActivityWatch</a> (free, keeps everything on this computer) and leave it running. The monitor checks for it every minute.';
+}
+setInterval(() => awSync(), 15000);
+setTimeout(() => awSync(true), 10000);   // after the start-up has loaded today
+
 // ---- controls
 for (const id of ['hrDelta', 'varPct']) {
   $(id).addEventListener('input', () => { settings[id] = +$(id).value; store.set({ settings }); guideBaseline(); render(baseline?.done ? current() : null); });
@@ -757,7 +819,7 @@ function inRange() {
   const cutoff = dayKey(Date.now() - (range - 1) * 86400e3);
   return [...histCache.keys()].sort().filter(d => {
     const r = histCache.get(d);
-    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length || r.act?.length);
+    return d >= cutoff && (r.min.length || r.bases.length || r.alerts.length || r.act?.length || r.aw?.length);
   });
 }
 
@@ -851,9 +913,23 @@ function dayDetailSVG(rec) {
 
 // the day's time by site, with the median heart rate in the minutes spent mostly on each
 const topSite = a => { let best = null, max = 0; for (const [s, v] of Object.entries(a.sites)) if (v > max) { max = v; best = s; } return max >= 30 ? best : null; };
+const topApp = row => { let best = null, max = 0; for (const [a, v] of Object.entries(row)) if (v > max) { max = v; best = a; } return max >= 30 ? best : null; };
+function dayPrograms(rec) {
+  const aw = rec.aw || [];
+  if (!aw.length) return '';
+  const hr = new Map(rec.min.map(m => [m[0], m[1]])), apps = new Map();
+  for (const [k, row] of aw) {
+    for (const [a, v] of Object.entries(row)) { const e = apps.get(a) || { sec: 0, hrs: [] }; e.sec += v; apps.set(a, e); }
+    const top = topApp(row);
+    if (top && hr.has(k)) apps.get(top).hrs.push(hr.get(k));
+  }
+  const rows = [...apps].filter(([, e]) => e.sec >= 60).sort((a, b) => b[1].sec - a[1].sec).slice(0, 12)
+    .map(([a, e]) => `<tr><td>${a.replace(/[<>&]/g, '')}</td><td>${dur(Math.round(e.sec / 60))}</td><td>${e.hrs.length ? Math.round(median(e.hrs)) + ' bpm' : '—'}</td></tr>`).join('');
+  return rows ? `<div class="tablewrap"><table><thead><tr><th>Program</th><th>Time</th><th>Median heart rate</th></tr></thead><tbody>${rows}</tbody></table></div>` : '';
+}
 function dayActivity(rec) {
   const act = rec.act || [];
-  if (!act.length) return '';
+  if (!act.length) return dayPrograms(rec);
   const hr = new Map(rec.min.map(m => [m[0], m[1]]));
   const tot = { active: 0, chrome: 0, other: 0, audio: 0, call: 0, tabs: 0, apps: 0 }, sites = new Map();
   for (const a of act) {
@@ -871,6 +947,7 @@ function dayActivity(rec) {
   const kindLine = kindMin.typing + kindMin.scrolling
     ? `<p class="note">Typing ${dur(kindMin.typing)}${kinds.typing.length ? ` (median ${Math.round(median(kinds.typing))} bpm)` : ''} · scrolling or reading ${dur(kindMin.scrolling)}${kinds.scrolling.length ? ` (median ${Math.round(median(kinds.scrolling))} bpm)` : ''}, in web pages</p>` : '';
   return `${kindLine}<p class="note">Active ${m(tot.active)} · in Chrome ${m(tot.chrome)} · other programs ${m(tot.other)}${tot.call >= 60 ? ` · calls ${m(tot.call)}` : ''}${tot.audio >= 60 ? ` · sound playing ${m(tot.audio)}` : ''}${hours >= 0.25 ? ` · ${Math.round(tot.tabs / hours)} tab switches and ${Math.round(tot.apps / hours)} switches in or out of Chrome an hour` : ''}</p>
+    ${dayPrograms(rec)}
     ${rows ? `<div class="tablewrap"><table><thead><tr><th>Site</th><th>Time</th><th>Median heart rate</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}`;
 }
 
@@ -905,17 +982,17 @@ async function exportAll() {
 // every minute in the chosen range, for a spreadsheet
 function downloadCSV() {
   const rows = [['day', 'time', 'heart_rate', 'readings', 'baseline_hr', 'baseline_variability', 'variability_5min', 'suggestion',
-    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind']];
+    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind', 'top_program']];
   for (const day of inRange()) {
     const rec = histCache.get(day);
     const vars = new Map(rec.vars), alerts = new Map(rec.alerts.map(a => [Math.floor(a.t / 60000), a]));
-    const acts = new Map((rec.act || []).map(a => [a.k, a]));
+    const acts = new Map((rec.act || []).map(a => [a.k, a])), aws = new Map(rec.aw || []);
     for (const [k, bpm, n] of rec.min) {
       const t = new Date(k * 60000), a = alerts.get(k), base = baseAt(rec, k), x = acts.get(k);
       rows.push([day, t.toTimeString().slice(0, 5), bpm, n, base?.hr ?? '', base?.v ?? '', vars.get(k) ?? '',
         a ? `${a.type}${a.opened ? ' (opened)' : a.snoozed ? ' (not now)' : ''}` : '',
         x?.active ?? '', x?.chrome ?? '', x?.other ?? '', x ? topSite(x) ?? '' : '', x?.tabs ?? '', x?.apps ?? '', x?.audio ?? '', x?.call ?? '',
-        x?.typed ?? '', x?.keys ?? '', x?.scroll ?? '', x?.wheel ?? '', x?.clicks ?? '', x?.move ?? '', x ? minuteKind(x) ?? '' : '']);
+        x?.typed ?? '', x?.keys ?? '', x?.scroll ?? '', x?.wheel ?? '', x?.clicks ?? '', x?.move ?? '', x ? minuteKind(x) ?? '' : '', aws.has(k) ? topApp(aws.get(k)) ?? '' : '']);
     }
   }
   const blob = new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
