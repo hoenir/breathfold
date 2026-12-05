@@ -829,6 +829,13 @@ async function ghDailyRoll(type, from, todayK, each) {
     a = dayKey(zD.getTime() + 5 * 3600e3);
   }
 }
+async function ghIntervals(type, field, from) {
+  const tries = [`${field}.interval.civil_start_time >= "${from}"`, `${field}.interval.start_time >= "${new Date(from + 'T00:00').toISOString()}"`, null];
+  for (const f of tries) {
+    try { return await ghPages(`dataTypes/${type}/dataPoints?pageSize=10000${f ? '&filter=' + encodeURIComponent(f) : ''}`); }
+    catch (e) { if (e.status !== 400 || !f) throw e; }
+  }
+}
 // workouts since a date: Google's merged list where it gives one, otherwise the plain list
 async function ghExercise(from) {
   const q = `pageSize=25&filter=${encodeURIComponent(`exercise.interval.civil_start_time >= "${from}"`)}`;
@@ -838,18 +845,6 @@ async function ghExercise(from) {
   }
   return ghPages(`dataTypes/exercise/dataPoints?${q}`);
 }
-// the day's active zone minutes: the documented field names of this sum aren't published, so take the total if
-// there is one, otherwise add up whatever sums it holds (per zone); the raw value is kept alongside
-function azmTotal(v) {
-  if (v.activeZoneMinutesSum != null) return num(v.activeZoneMinutesSum);
-  let tot = null;
-  const walk = o => { for (const [k, x] of Object.entries(o || {})) {
-    if (x && typeof x === 'object') walk(x);
-    else if (/sum$/i.test(k) && x !== '' && !isNaN(+x)) tot = (tot || 0) + +x;
-  } };
-  walk(v);
-  return tot;
-}
 const secs = d => d == null || d === '' ? null : parseFloat(d);           // "1234.5s"
 const mins = d => d == null || d === '' ? null : Math.round(parseFloat(d) / 60);
 const ymd = d => d && `${d.year}-${String(d.month).padStart(2, '0')}-${String(d.day).padStart(2, '0')}`;
@@ -857,8 +852,8 @@ const num = v => v == null || v === '' ? null : +v;
 async function fitSync(force) {
   if (fitBusy || (!fit.refresh && !fit.calRefresh)) return;
   const { fitLast = 0, fitFrom: ff, fitV } = await store.get(['fitLast', 'fitFrom', 'fitV']);
-  const fitFrom = fitV === 2 ? ff : null;      // version 2 adds workouts: fetch the whole history once more
-  if (!force && fitV === 2 && Date.now() - fitLast < 3 * 3600e3) return;
+  const fitFrom = fitV === 3 ? ff : null;      // a new version of what's fetched: fetch the whole history once more
+  if (!force && fitV === 3 && Date.now() - fitLast < 3 * 3600e3) return;
   fitBusy = true;
   try {
     const todayK = dayKey(Date.now());
@@ -888,12 +883,20 @@ async function fitSync(force) {
     }
     // steps and active zone minutes: daily totals, 90 days per request
     await ghDailyRoll('steps', from, todayK, r => put(ymd(r.civilStartTime?.date), 'steps', num(r.steps?.countSum)));
+    // active zone minutes: the documented records (1 per minute in fat burn, 2 in cardio or peak), added up per day
+    let azmMsg = '';
     try {
-      await ghDailyRoll('active-zone-minutes', from, todayK, r => {
-        const v = r.activeZoneMinutes; if (!v) return;
-        put(ymd(r.civilStartTime?.date), 'azm', azmTotal(v)); put(ymd(r.civilStartTime?.date), 'azmRaw', v);
-      });
-    } catch (e) { console.warn('active zone minutes', e); }
+      const az = new Map();
+      for (const p of await ghIntervals('active-zone-minutes', 'active_zone_minutes', from)) {
+        const x = p.activeZoneMinutes, iv = x?.interval; if (!x || !iv) continue;
+        const t = iv.startTime ? Date.parse(iv.startTime) : NaN;
+        const d = !isNaN(t) ? dayKey(t) : ymd(iv.civilStartTime?.date);
+        const zone = String(x.heartRateZone || '').toLowerCase(), v = num(x.activeZoneMinutes) || 0;
+        const o = az.get(d) || az.set(d, { azm: 0, zones: {} }).get(d);
+        o.azm += v; if (zone) o.zones[zone] = (o.zones[zone] || 0) + v;
+      }
+      for (const [d, o] of az) { put(d, 'azm', o.azm); put(d, 'azmZones', o.zones); }
+    } catch (e) { console.warn('active zone minutes', e); azmMsg = ` · active zone minutes failed: ${e.message}`; }
     // workouts, by the day they started
     const exByDay = new Map();
     let exs = [];
@@ -923,7 +926,7 @@ async function fitSync(force) {
       rec.fit = { ...(rec.fit || {}), ...vals, fetched: Date.now() };
       await saveDay(rec);
     }
-    healthMsg = `Fitbit: ${got.size} day${got.size === 1 ? '' : 's'} updated at ${clock(Date.now())}`;
+    healthMsg = `Fitbit: ${got.size} day${got.size === 1 ? '' : 's'} updated at ${clock(Date.now())}${azmMsg}`;
     } catch (e) {
       healthMsg = e.reason === 'ACCOUNT_NOT_LINKED' ? 'Google says your account isn\'t linked yet: sign in to the Google Health app on your phone with this Google account, then press Fetch now.'
         : e.code === 'invalid_grant' ? 'The Fitbit sign-in has expired (in Testing mode Google ends it after 7 days). Press Connect again.'
@@ -933,7 +936,7 @@ async function fitSync(force) {
     }
     const ok = calMsg !== null;
     calMsg = await calSync(from, todayK);
-    if (ok) await store.set({ fitLast: Date.now(), fitFrom: dayKey(Date.now() - 3 * 86400e3), fitV: 2 });
+    if (ok) await store.set({ fitLast: Date.now(), fitFrom: dayKey(Date.now() - 3 * 86400e3), fitV: 3 });
     fitShow(healthMsg + calMsg);
     renderHistory();
   } catch (e) {
@@ -1340,7 +1343,7 @@ function dayFit(rec) {
   if (f.rhr != null) bits.push(`resting heart rate ${f.rhr} bpm`);
   if (f.hrv?.avg != null) bits.push(`HRV ${Math.round(f.hrv.avg)} ms`);
   if (f.steps != null) bits.push(`${f.steps.toLocaleString()} steps`);
-  if (f.azm != null) bits.push(`${f.azm} active zone minutes`);
+  if (f.azm != null) bits.push(`${f.azm} active zone minutes${f.azmZones && Object.keys(f.azmZones).length ? ` (${['fat_burn', 'cardio', 'peak'].filter(z => f.azmZones[z]).map(z => `${z.replace('_', ' ')} ${f.azmZones[z]}`).join(', ')})` : ''}`);
   const ex = (f.ex || []).map(e => `${clock(e.start)} ${esc(exName(e))} ${dur(e.min)}${e.km ? `, ${e.km} km` : ''}${e.avgHr ? `, ${e.avgHr} bpm average` : ''}${e.kcal ? `, ${e.kcal} kcal` : ''}`);
   return (bits.length ? `<p class="note">Fitbit: ${bits.join(' · ')}</p>` : '') + (ex.length ? `<p class="note">Workouts: ${ex.join(' · ')}</p>` : '');
 }
