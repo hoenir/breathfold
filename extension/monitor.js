@@ -818,12 +818,47 @@ async function ghDaily(type, field, from) {
   try { return await ghPages(`dataTypes/${type}/dataPoints?pageSize=1000&filter=${encodeURIComponent(`${field}.date >= "${from}"`)}`); }
   catch (e) { if (e.status !== 400) throw e; return ghPages(`dataTypes/${type}/dataPoints?pageSize=1000`); }
 }
+// a summed daily value, 90 days per request
+async function ghDailyRoll(type, from, todayK, each) {
+  const civ = d => ({ date: { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() }, time: { hours: 0, minutes: 0, seconds: 0, nanos: 0 } });
+  for (let a = from; a <= todayK;) {
+    const aD = new Date(a + 'T12:00'), zD = new Date(Math.min(aD.getTime() + 89 * 86400e3, Date.parse(todayK + 'T12:00')) + 86400e3);
+    const j = await ghCall(`dataTypes/${type}/dataPoints:dailyRollUp`, { range: { start: civ(aD), end: civ(zD) }, windowSizeDays: 1,
+      dataSourceFamily: 'users/me/dataSourceFamilies/google-sources' });
+    for (const r of j.rollupDataPoints || []) each(r);
+    a = dayKey(zD.getTime() + 5 * 3600e3);
+  }
+}
+// workouts since a date: Google's merged list where it gives one, otherwise the plain list
+async function ghExercise(from) {
+  const q = `pageSize=25&filter=${encodeURIComponent(`exercise.interval.civil_start_time >= "${from}"`)}`;
+  for (const fam of ['google-sources', 'google-wearables']) {
+    try { return await ghPages(`dataTypes/exercise/dataPoints:reconcile?${q}&dataSourceFamily=${encodeURIComponent('users/me/dataSourceFamilies/' + fam)}`); }
+    catch (e) { if (e.status !== 400 && e.status !== 404) throw e; }
+  }
+  return ghPages(`dataTypes/exercise/dataPoints?${q}`);
+}
+// the day's active zone minutes: the documented field names of this sum aren't published, so take the total if
+// there is one, otherwise add up whatever sums it holds (per zone); the raw value is kept alongside
+function azmTotal(v) {
+  if (v.activeZoneMinutesSum != null) return num(v.activeZoneMinutesSum);
+  let tot = null;
+  const walk = o => { for (const [k, x] of Object.entries(o || {})) {
+    if (x && typeof x === 'object') walk(x);
+    else if (/sum$/i.test(k) && x !== '' && !isNaN(+x)) tot = (tot || 0) + +x;
+  } };
+  walk(v);
+  return tot;
+}
+const secs = d => d == null || d === '' ? null : parseFloat(d);           // "1234.5s"
+const mins = d => d == null || d === '' ? null : Math.round(parseFloat(d) / 60);
 const ymd = d => d && `${d.year}-${String(d.month).padStart(2, '0')}-${String(d.day).padStart(2, '0')}`;
 const num = v => v == null || v === '' ? null : +v;
 async function fitSync(force) {
   if (fitBusy || (!fit.refresh && !fit.calRefresh)) return;
-  const { fitLast = 0, fitFrom } = await store.get(['fitLast', 'fitFrom']);
-  if (!force && Date.now() - fitLast < 3 * 3600e3) return;
+  const { fitLast = 0, fitFrom: ff, fitV } = await store.get(['fitLast', 'fitFrom', 'fitV']);
+  const fitFrom = fitV === 2 ? ff : null;      // version 2 adds workouts: fetch the whole history once more
+  if (!force && fitV === 2 && Date.now() - fitLast < 3 * 3600e3) return;
   fitBusy = true;
   try {
     const todayK = dayKey(Date.now());
@@ -851,15 +886,30 @@ async function fitSync(force) {
       const naps = list.filter(x => x !== night);
       put(d, 'naps', naps.length ? naps.map(({ detail, ...x }) => x) : []);
     }
-    // steps: daily totals, 90 days per request
-    for (let a = from; a <= todayK;) {
-      const aD = new Date(a + 'T12:00'), zD = new Date(Math.min(aD.getTime() + 89 * 86400e3, Date.parse(todayK + 'T12:00')) + 86400e3);
-      const civ = d => ({ date: { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() }, time: { hours: 0, minutes: 0, seconds: 0, nanos: 0 } });
-      const j = await ghCall('dataTypes/steps/dataPoints:dailyRollUp', { range: { start: civ(aD), end: civ(zD) }, windowSizeDays: 1,
-        dataSourceFamily: 'users/me/dataSourceFamilies/google-sources' });
-      for (const r of j.rollupDataPoints || []) put(ymd(r.civilStartTime?.date), 'steps', num(r.steps?.countSum));
-      a = dayKey(zD.getTime() + 5 * 3600e3);
+    // steps and active zone minutes: daily totals, 90 days per request
+    await ghDailyRoll('steps', from, todayK, r => put(ymd(r.civilStartTime?.date), 'steps', num(r.steps?.countSum)));
+    try {
+      await ghDailyRoll('active-zone-minutes', from, todayK, r => {
+        const v = r.activeZoneMinutes; if (!v) return;
+        put(ymd(r.civilStartTime?.date), 'azm', azmTotal(v)); put(ymd(r.civilStartTime?.date), 'azmRaw', v);
+      });
+    } catch (e) { console.warn('active zone minutes', e); }
+    // workouts, by the day they started
+    const exByDay = new Map();
+    let exs = [];
+    try { exs = await ghExercise(from); } catch (e) { console.warn('workouts', e); }   // optional: never stops the rest
+    for (const p of exs) {
+      const x = p.exercise; if (!x?.interval) continue;
+      const m = x.metricsSummary || {}, z = m.heartRateZoneDurations || {};
+      const start = Date.parse(x.interval.startTime), end = Date.parse(x.interval.endTime);
+      const act = secs(x.activeDuration);
+      const one = { start, end, type: x.exerciseType || null, name: x.displayName || null, min: Math.round((act ?? (end - start) / 1000) / 60),
+        kcal: m.caloriesKcal != null ? Math.round(m.caloriesKcal) : null, km: m.distanceMillimeters ? +(m.distanceMillimeters / 1e6).toFixed(2) : null,
+        steps: num(m.steps), avgHr: num(m.averageHeartRateBeatsPerMinute), azm: num(m.activeZoneMinutes),
+        zones: { light: mins(z.lightTime), moderate: mins(z.moderateTime), vigorous: mins(z.vigorousTime), peak: mins(z.peakTime) } };
+      const d = dayKey(start); (exByDay.get(d) || exByDay.set(d, []).get(d)).push(one);
     }
+    for (const [d, l] of exByDay) put(d, 'ex', l.sort((p, q) => p.start - q.start));
     for (const p of await ghDaily('daily-resting-heart-rate', 'daily_resting_heart_rate', from)) {
       const x = p.dailyRestingHeartRate; if (x) put(ymd(x.date), 'rhr', num(x.beatsPerMinute));
     }
@@ -883,7 +933,7 @@ async function fitSync(force) {
     }
     const ok = calMsg !== null;
     calMsg = await calSync(from, todayK);
-    if (ok) await store.set({ fitLast: Date.now(), fitFrom: dayKey(Date.now() - 3 * 86400e3) });
+    if (ok) await store.set({ fitLast: Date.now(), fitFrom: dayKey(Date.now() - 3 * 86400e3), fitV: 2 });
     fitShow(healthMsg + calMsg);
     renderHistory();
   } catch (e) {
@@ -1002,63 +1052,89 @@ $('test').addEventListener('click', () => chrome.notifications.create('suggest-t
   buttons: [{ title: 'Start recovery' }, { title: 'Not now (1 h)' }], requireInteraction: true,
 }, () => setTimeout(() => chrome.notifications.clear('suggest-test'), 10000)));
 
-// ---- check-in: at the start of a computer session (Chrome starting, or back after a long time away), three
-// taps on how you are, plus a note if you like. It sits at the top of this tab with a short notification and is
-// put away after half an hour; skipped ones are kept too. Answered or not, it never blocks anything.
+// ---- journal and check-in: the card at the top is always open for a note and three optional ratings. At the
+// start of a computer session (Chrome starting, or back after a long time away) it asks, with a short notification;
+// an untouched ask is put away after half an hour and kept as skipped. What you've typed is kept across reloads.
 const CHECKIN_Q = [['tension', 'Tension', 'calm', 'tense'], ['energy', 'Energy', 'drained', 'energetic'], ['mood', 'Mood', 'low', 'good']];
-let checkin = null;                  // the open one: { t, reason, tension, energy, mood }
+let checkin = null;                  // a session check-in waiting for an answer: { t, reason }
+let draft = { note: '' };            // what's in the card now: ratings and note
+let draftTimer = 0;
+const draftSave = () => { clearTimeout(draftTimer); draftTimer = setTimeout(() => store.set({ journalDraft: draft }), 400); };
+const touched = () => CHECKIN_Q.some(([k]) => draft[k] != null) || !!draft.note.trim();
+const esc = x => String(x).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
 async function offerCheckin(reason) {
-  if (checkin || (!settings.checkin && reason !== 'manual')) return;
+  if (checkin || !settings.checkin) return;
   checkin = { t: Date.now(), reason };
   await chrome.storage.session.set({ checkin });
   renderCheckin();
-  if (reason !== 'manual') {
-    chrome.notifications.create('checkin', { type: 'basic', iconUrl: 'icon-128.png', title: 'Quick check-in?',
-      message: 'Three taps on how you\'re starting this session. It\'s waiting in the Monitor tab.', silent: true }, () => setTimeout(() => chrome.notifications.clear('checkin'), 10000));
-  }
+  chrome.notifications.create('checkin', { type: 'basic', iconUrl: 'icon-128.png', title: 'Quick check-in?',
+    message: 'A few taps on how you\'re starting this session. It\'s waiting in the Monitor tab.', silent: true }, () => setTimeout(() => chrome.notifications.clear('checkin'), 10000));
 }
-async function closeCheckin(save) {
-  if (!checkin) return;
-  const c = checkin; checkin = null;
+async function endCheckin() {
+  checkin = null;
   await chrome.storage.session.remove('checkin');
   chrome.notifications.clear('checkin');
+}
+async function saveEntry() {
+  if (!touched()) return;
   const rec = await ensureToday(), now = Date.now();
-  const hrs = samples.filter(s => s.t >= now - HR_WIN).map(s => s.bpm);
-  const entry = { t: c.t, reason: c.reason };
-  if (save) {
-    Object.assign(entry, { answered: now, tension: c.tension ?? null, energy: c.energy ?? null, mood: c.mood ?? null, hr: hrs.length ? Math.round(mean(hrs)) : null });
-    const note = $('ci-note').value.trim().slice(0, 200);
-    if (note) entry.note = note;
-  } else entry.skipped = true;
+  const hrs = samples.filter(x => x.t >= now - HR_WIN).map(x => x.bpm);
+  const entry = { t: checkin?.t ?? now, reason: checkin?.reason ?? 'journal', answered: now,
+    tension: draft.tension ?? null, energy: draft.energy ?? null, mood: draft.mood ?? null, hr: hrs.length ? Math.round(mean(hrs)) : null };
+  const note = draft.note.trim();
+  if (note) entry.note = note;
   (rec.checkins ||= []).push(entry);
   await saveDay(rec);
-  $('ci-note').value = '';
+  if (checkin) await endCheckin();
+  draft = { note: '' }; clearTimeout(draftTimer); await store.set({ journalDraft: draft });
+  $('ci-note').value = ''; noteSize();
+  renderCheckin(); renderHistory();
+}
+async function skipCheckin() {
+  if (!checkin) return;
+  const rec = await ensureToday();
+  (rec.checkins ||= []).push({ t: checkin.t, reason: checkin.reason, skipped: true });
+  await saveDay(rec);
+  await endCheckin();
   renderCheckin(); renderHistory();
 }
 function renderCheckin() {
-  $('checkin').hidden = !checkin;
-  if (!checkin) return;
+  $('ci-title').textContent = checkin ? 'How are you starting?' : 'Journal';
+  $('ci-hint').textContent = checkin ? 'a few taps, then carry on' : 'how you are, and anything that might matter';
+  $('checkin').classList.toggle('asking', !!checkin);
+  $('ci-skip').hidden = !checkin;
   $('ci-qs').innerHTML = CHECKIN_Q.map(([key, label, lo, hi]) => `<div class="ci-q"><span class="k">${label}</span><span class="ci-lo">${lo}</span>
-    ${[1, 2, 3, 4, 5].map(v => `<button type="button" data-q="${key}" data-v="${v}" class="${checkin[key] === v ? 'on' : ''}">${v}</button>`).join('')}<span class="ci-hi">${hi}</span></div>`).join('');
-  $('ci-save').disabled = !CHECKIN_Q.some(([k]) => checkin[k] != null);
+    ${[1, 2, 3, 4, 5].map(v => `<button type="button" data-q="${key}" data-v="${v}" class="${draft[key] === v ? 'on' : ''}">${v}</button>`).join('')}<span class="ci-hi">${hi}</span></div>`).join('');
+  $('ci-save').disabled = !touched();
+}
+// the note grows with what you write (up to a point, then it scrolls); it can also be dragged taller
+function noteSize() {
+  const el = $('ci-note');
+  if (!el.style) return;
+  el.style.height = 'auto';
+  el.style.height = Math.min(Math.max(el.scrollHeight + 2, 0), 480) + 'px';
 }
 $('ci-qs').addEventListener('click', e => {
   const b = e.target.closest('button[data-q]');
-  if (!b || !checkin) return;
-  checkin[b.dataset.q] = checkin[b.dataset.q] === +b.dataset.v ? undefined : +b.dataset.v;   // tap again to clear
-  chrome.storage.session.set({ checkin });
-  renderCheckin();
+  if (!b) return;
+  draft[b.dataset.q] = draft[b.dataset.q] === +b.dataset.v ? undefined : +b.dataset.v;   // tap again to clear
+  draftSave(); renderCheckin();
 });
-$('ci-save').addEventListener('click', () => closeCheckin(true));
-$('ci-skip').addEventListener('click', () => closeCheckin(false));
-$('checkin-now').addEventListener('click', () => offerCheckin('manual'));
-setInterval(() => { if (checkin && Date.now() - checkin.t > CHECKIN_WAIT) closeCheckin(false); }, 60000);
-function dayCheckins(rec) {
-  const list = rec.checkins || [];
+$('ci-note').addEventListener('input', () => { draft.note = $('ci-note').value; draftSave(); noteSize(); $('ci-save').disabled = !touched(); });
+$('ci-note').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveEntry(); } });
+$('ci-save').addEventListener('click', saveEntry);
+$('ci-skip').addEventListener('click', skipCheckin);
+setInterval(() => { if (checkin && !touched() && Date.now() - checkin.t > CHECKIN_WAIT) skipCheckin(); }, 60000);
+function dayJournal(rec) {
+  const list = (rec.checkins || []).slice().sort((a, b) => (a.answered || a.t) - (b.answered || b.t));
   if (!list.length) return '';
-  const esc = x => x.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
-  return `<p class="note">Check-ins: ${list.map(c => `${clock(c.answered || c.t)} ${c.skipped ? 'skipped'
-    : CHECKIN_Q.filter(([k]) => c[k] != null).map(([k, l]) => `${l.toLowerCase()} ${c[k]}`).join(', ') + (c.hr ? ` (${c.hr} bpm)` : '') + (c.note ? ` “${esc(c.note)}”` : '')}`).join(' · ')}</p>`;
+  return `<div class="journal">${list.map(c => {
+    if (c.skipped) return `<div class="j">${clock(c.t)} · check-in skipped</div>`;
+    const bits = CHECKIN_Q.filter(([k]) => c[k] != null).map(([k, l]) => `${l.toLowerCase()} ${c[k]}`);
+    if (c.hr) bits.push(`${c.hr} bpm`);
+    if (c.reason !== 'journal') bits.push('start of session');
+    return `<div class="j">${clock(c.answered || c.t)}${bits.length ? ' · ' + bits.join(' · ') : ''}${c.note ? `<div class="jn">${esc(c.note)}</div>` : ''}</div>`;
+  }).join('')}</div>`;
 }
 
 // ---- start
@@ -1075,7 +1151,9 @@ function dayCheckins(rec) {
   if (!running || !s.baseline) await startBaseline(running ? 'first' : 'chrome start'); else baseline = s.baseline;
   $('ci-on').checked = settings.checkin; $('ci-away').value = settings.checkinAway;
   ({ checkin = null } = await chrome.storage.session.get('checkin'));
-  renderCheckin();
+  const { journalDraft } = await store.get('journalDraft');
+  if (journalDraft) { draft = { note: '', ...journalDraft }; $('ci-note').value = draft.note; }
+  renderCheckin(); noteSize();
   if (!running) offerCheckin('chrome start');
   // are you at the computer? (no new-day baseline and no notifications while away or locked)
   chrome.idle.setDetectionInterval(IDLE_S);
@@ -1115,7 +1193,20 @@ async function initHistory() {
   }
   document.querySelectorAll('[data-range]').forEach(b => b.addEventListener('click', () => { range = +b.dataset.range; renderHistory(); }));
   $('csv').addEventListener('click', downloadCSV);
-  $('hist-rows').addEventListener('click', e => { const tr = e.target.closest('tr[data-day]'); if (tr) { selDay = tr.dataset.day; renderHistory(); } });
+  $('hist-rows').addEventListener('click', e => { const tr = e.target.closest('tr[data-day]'); if (tr) { selDay = tr.dataset.day; renderHistory(); $('day').scrollIntoView({ behavior: 'smooth' }); } });
+  const step = dir => { const days = inRange(), i = days.indexOf(selDay) + dir; if (days[i]) { selDay = days[i]; renderHistory(); } };
+  $('day-prev').addEventListener('click', () => step(-1));
+  $('day-next').addEventListener('click', () => step(1));
+  // the section menu: the one you're looking at is lit
+  const links = [...document.querySelectorAll('#nav a')];
+  const lit = () => {
+    let cur = links[0];
+    const atEnd = innerHeight + scrollY >= document.documentElement.scrollHeight - 4;
+    for (const a of links) { const el = document.querySelector(a.getAttribute('href')); if (el && !el.hidden && el.getBoundingClientRect().top < 140) cur = a; }
+    if (atEnd) cur = links[links.length - 1];
+    links.forEach(a => a.classList.toggle('on', a === cur));
+  };
+  addEventListener('scroll', lit, { passive: true }); lit();
   renderHistory();
 }
 
@@ -1148,8 +1239,10 @@ function renderHistory() {
   if (!$('hist-rows')) return;
   const days = inRange(), sums = days.map(d => daySummary(histCache.get(d)));
   document.querySelectorAll('[data-range]').forEach(b => b.classList.toggle('on', +b.dataset.range === range));
-  $('hist-empty').hidden = days.length > 0;
-  $('hist-body').hidden = !days.length;
+  $('hist-empty').hidden = $('day-empty').hidden = days.length > 0;
+  $('hist-body').hidden = $('day-body').hidden = !days.length;
+  renderRecoveries();
+  $('fit-charts').innerHTML = fitCharts();
   if (!days.length) return;
 
   $('trend').innerHTML = trendSVG(sums);
@@ -1164,13 +1257,14 @@ function renderHistory() {
     <td>${s.alerts ? `${s.alerts}${s.opened ? ` · ${s.opened} opened` : ''}` : '—'}</td>
     <td>${s.sleep != null ? dur(s.sleep) : '—'}</td><td>${s.rhr != null ? s.rhr + ' bpm' : '—'}</td><td>${s.steps != null ? s.steps.toLocaleString() : '—'}</td></tr>`).join('');
 
-  renderRecoveries();
   if (!selDay || !histCache.has(selDay)) selDay = days[days.length - 1];
   const rec = histCache.get(selDay);
   $('day-title').textContent = dayLabel(selDay, true);
   $('day-chart').innerHTML = dayDetailSVG(rec) || '<p class="note">No heart-rate data on this day.</p>';
-  $('day-act').innerHTML = dayCheckins(rec) + dayFit(rec) + dayCal(rec) + dayActivity(rec);
+  $('day-act').innerHTML = dayJournal(rec) + dayFit(rec) + dayCal(rec) + dayActivity(rec);
   document.querySelectorAll('#hist-rows tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.day === selDay));
+  const at = days.indexOf(selDay);
+  $('day-prev').disabled = at <= 0; $('day-next').disabled = at < 0 || at >= days.length - 1;
 }
 
 // each day: its baseline (glow) and its median heart rate while you were at the computer (ember)
@@ -1246,7 +1340,76 @@ function dayFit(rec) {
   if (f.rhr != null) bits.push(`resting heart rate ${f.rhr} bpm`);
   if (f.hrv?.avg != null) bits.push(`HRV ${Math.round(f.hrv.avg)} ms`);
   if (f.steps != null) bits.push(`${f.steps.toLocaleString()} steps`);
-  return bits.length ? `<p class="note">Fitbit: ${bits.join(' · ')}</p>` : '';
+  if (f.azm != null) bits.push(`${f.azm} active zone minutes`);
+  const ex = (f.ex || []).map(e => `${clock(e.start)} ${esc(exName(e))} ${dur(e.min)}${e.km ? `, ${e.km} km` : ''}${e.avgHr ? `, ${e.avgHr} bpm average` : ''}${e.kcal ? `, ${e.kcal} kcal` : ''}`);
+  return (bits.length ? `<p class="note">Fitbit: ${bits.join(' · ')}</p>` : '') + (ex.length ? `<p class="note">Workouts: ${ex.join(' · ')}</p>` : '');
+}
+
+const exName = e => e.name || (e.type ? e.type[0] + e.type.slice(1).toLowerCase().replace(/_/g, ' ') : 'Workout');
+// every day of the History range, oldest first
+function rangeDays() {
+  const out = [];
+  for (let i = range - 1; i >= 0; i--) out.push(dayKey(Date.now() - i * 86400e3));
+  return out;
+}
+const STAGE = { deep: ['#9fd4c4', 'deep'], light: ['rgba(159,212,196,0.42)', 'light'], rem: ['#b7a8dc', 'REM'], awake: ['#e8a08f', 'awake'] };
+function fitCharts() {
+  const days = rangeDays(), fits = days.map(d => histCache.get(d)?.fit || null);
+  if (!fits.some(Boolean)) return `<p class="note">${fit.refresh ? 'No Fitbit data in this range yet.' : 'Connect Fitbit below to see sleep and activity here.'}</p>`;
+  const asleep = fits.map(f => f?.sleep?.asleep).filter(v => v != null), steps = fits.map(f => f?.steps).filter(v => v != null);
+  const workouts = fits.reduce((n, f) => n + (f?.ex?.length || 0), 0);
+  return `<div class="charttitle">Sleep${asleep.length ? ` · typical night ${dur(Math.round(median(asleep)))} asleep` : ''}</div>${sleepSVG(days, fits)}
+    <div class="legend">${Object.values(STAGE).map(([c, l]) => `<span><i style="background:${c};height:8px;width:8px"></i>${l}</span>`).join('')}<span>bars run from falling asleep (top) to waking</span></div>
+    <div class="charttitle">Activity${steps.length ? ` · typical day ${Math.round(median(steps)).toLocaleString()} steps` : ''}${workouts ? ` · ${workouts} workout${workouts > 1 ? 's' : ''}` : ''}</div>${activitySVG(days, fits)}
+    <div class="legend"><span><i style="background:rgba(228,236,230,0.4);height:8px;width:8px"></i>steps</span><span><i style="background:#9fd4c4;height:8px;width:8px"></i>${fits.some(f => f?.azm != null) ? 'active zone minutes' : 'workout minutes'}</span><span><i style="background:#e8a08f;height:8px;width:8px;border-radius:50%"></i>workout</span></div>`;
+}
+// each night as a bar on the clock, 20:00 to 12:00, coloured by sleep stage, with the hours asleep below
+function sleepSVG(days, fits) {
+  const W = 600, H = 210, pl = 38, pr = 8, pt = 8, pb = 30, n = days.length, span = 16 * 60;
+  const cw = (W - pl - pr) / n, bw = Math.max(2, Math.min(18, cw * 0.62));
+  const Y = m => pt + Math.min(span, Math.max(0, m)) / span * (H - pt - pb);
+  const grid = [], bars = [];
+  for (let h = 0; h <= 16; h += 2) {
+    const y = Y(h * 60);
+    grid.push(`<line x1="${pl}" x2="${W - pr}" y1="${y}" y2="${y}" stroke="rgba(228,236,230,${h % 4 ? 0.04 : 0.08})"/>`);
+    if (h % 4 === 0) grid.push(svgText(pl - 5, y + 3, 'end', `${String((20 + h) % 24).padStart(2, '0')}:00`));
+  }
+  const avg = [];
+  days.forEach((d, i) => {
+    const sl = fits[i]?.sleep; if (!sl?.start) return;
+    const ref = Date.parse(d + 'T00:00') - 4 * 3600e3, x = pl + i * cw + (cw - bw) / 2, M = t => (t - ref) / 60000;
+    const st = sl.stages || {}, tip = `${dayLabel(d, true)}: ${sl.asleep != null ? dur(sl.asleep) + ' asleep, ' : ''}${clock(sl.start)}–${clock(sl.end)}${['deep', 'rem', 'light', 'awake'].filter(k => st[k] != null).map(k => `, ${STAGE[k][1]} ${dur(st[k])}`).join('')}`;
+    const segs = sl.detail?.length ? sl.detail : [[sl.start, sl.end, 'light']];
+    bars.push(`<g><title>${tip}</title>${segs.map(([a, z, k]) => {
+      const y0 = Y(M(a)), y1 = Y(M(z));
+      return y1 > y0 ? `<rect x="${x.toFixed(1)}" y="${y0.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0.6, y1 - y0).toFixed(1)}" fill="${(STAGE[k] || STAGE.light)[0]}"/>` : '';
+    }).join('')}</g>`);
+    if (sl.asleep != null) { avg.push(sl.asleep); if (n <= 31) bars.push(svgText(x + bw / 2, H - pb + 12, 'middle', (sl.asleep / 60).toFixed(n <= 14 ? 1 : 0))); }
+  });
+  const ticks = [0, n - 1].map(i => svgText(pl + i * cw + cw / 2, H - 4, 'middle', dayLabel(days[i])));
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Sleep each night">${grid.join('')}${bars.join('')}${ticks.join('')}</svg>`;
+}
+// steps per day above; active zone minutes (or workout minutes) below, with a dot for each workout
+function activitySVG(days, fits) {
+  const W = 600, H = 190, pl = 38, pr = 8, n = days.length, cw = (W - pl - pr) / n, bw = Math.max(2, Math.min(18, cw * 0.62));
+  const top = [8, 88], bot = [104, 164];
+  const steps = fits.map(f => f?.steps ?? null), useAzm = fits.some(f => f?.azm != null);
+  const act = fits.map(f => f ? (useAzm ? f.azm : (f.ex || []).reduce((s, e) => s + (e.min || 0), 0) || null) ?? null : null);
+  const nice = v => { const p = 10 ** Math.floor(Math.log10(v)); return Math.ceil(v / p) * p; };
+  const sMax = nice(Math.max(1000, ...steps.filter(v => v != null))), aMax = nice(Math.max(10, ...act.filter(v => v != null)));
+  const out = [];
+  for (const [[y0, y1], max, lab] of [[top, sMax, v => v >= 1000 ? (v / 1000) + 'k' : v], [bot, aMax, v => v + ' min']]) {
+    out.push(`<line x1="${pl}" x2="${W - pr}" y1="${y0}" y2="${y0}" stroke="rgba(228,236,230,0.06)"/><line x1="${pl}" x2="${W - pr}" y1="${y1}" y2="${y1}" stroke="rgba(228,236,230,0.1)"/>`);
+    out.push(svgText(pl - 5, y0 + 8, 'end', lab(max)));
+  }
+  days.forEach((d, i) => {
+    const x = pl + i * cw + (cw - bw) / 2, f = fits[i];
+    if (steps[i] != null) { const h = steps[i] / sMax * (top[1] - top[0]); out.push(`<rect x="${x.toFixed(1)}" y="${(top[1] - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="rgba(228,236,230,0.32)"><title>${dayLabel(d, true)}: ${steps[i].toLocaleString()} steps</title></rect>`); }
+    if (act[i] != null) { const h = act[i] / aMax * (bot[1] - bot[0]); out.push(`<rect x="${x.toFixed(1)}" y="${(bot[1] - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="#9fd4c4" opacity="0.85"><title>${dayLabel(d, true)}: ${act[i]} ${useAzm ? 'active zone minutes' : 'workout minutes'}</title></rect>`); }
+    (f?.ex || []).forEach((e, j) => out.push(`<circle cx="${(x + bw / 2).toFixed(1)}" cy="${(bot[1] + 7 + j * 6).toFixed(1)}" r="2.4" fill="#e8a08f"><title>${dayLabel(d)} ${clock(e.start)}: ${esc(exName(e))}, ${dur(e.min)}${e.km ? `, ${e.km} km` : ''}${e.avgHr ? `, ${e.avgHr} bpm average` : ''}</title></circle>`));
+  });
+  out.push(...[0, n - 1].map(i => svgText(pl + i * cw + cw / 2, H - 4, 'middle', dayLabel(days[i]))));
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Steps and activity each day">${out.join('')}</svg>`;
 }
 
 // the day's time by site, with the median heart rate in the minutes spent mostly on each
@@ -1293,7 +1456,7 @@ function dayActivity(rec) {
 const mmss = sec => `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
 function renderRecoveries() {
   const all = [...histCache.values()].flatMap(d => d.recoveries || []).sort((a, b) => b.start - a.start);
-  $('rec-card').hidden = !all.length;
+  $('rec-empty').hidden = !!all.length; $('rec-body').hidden = !all.length;
   if (!all.length) return;
   const pat = p => `${p[0]}·${p[1]}·${p[2]}·${p[3]}`, what = t => t === 'hr' ? 'heart rate' : 'variability';
   const groups = new Map();

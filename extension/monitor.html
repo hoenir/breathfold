@@ -91,13 +91,34 @@
   }
   .pat { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; color: var(--dim); }
   .pat label { display: flex; gap: 6px; align-items: center; }
-  #checkin { border-color: rgba(159, 212, 196, 0.45); }
+  #checkin.asking { border-color: rgba(159, 212, 196, 0.45); }
   .ci-q { display: grid; grid-template-columns: 5.5em 4.5em repeat(5, 2.4em) auto; gap: 6px; align-items: center; }
   .ci-q .k, .ci-lo, .ci-hi { color: var(--dim); font-size: 0.75rem; }
   .ci-lo { text-align: right; }
   .ci-q button { padding: 5px 0; border-radius: 8px; }
   .ci-q button.on { background: rgba(159, 212, 196, 0.2); color: var(--moon); }
-  #ci-note { flex: 1; min-width: 12em; }
+  #ci-note {
+    width: 100%; min-height: 5.2em; max-height: 480px; resize: vertical; font: inherit; line-height: 1.55; color: var(--moon);
+    background: rgba(10, 22, 25, 0.35); border: 1px solid var(--hair); border-radius: 10px; padding: 9px 11px;
+  }
+  #ci-note:focus-visible { outline: 1px solid var(--glow); outline-offset: 1px; }
+  .journal { display: grid; gap: 0; margin: 4px 0 6px; }
+  .journal .j { border-top: 1px solid var(--hair); padding: 7px 0; font-size: 0.75rem; color: var(--dim); }
+  .journal .jn { white-space: pre-wrap; color: var(--moon); margin-top: 3px; line-height: 1.55; }
+  nav#nav {
+    position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 9px 4px;
+    margin: -12px 0 -10px; background: rgba(10, 22, 25, 0.82); backdrop-filter: blur(8px);
+    font-size: 0.72rem; letter-spacing: 0.08em; border-bottom: 1px solid transparent;
+  }
+  nav#nav a { color: var(--dim); text-decoration: none; opacity: 0.75; transition: color 0.2s, opacity 0.2s; }
+  nav#nav a:hover, nav#nav a.on { color: var(--glow); opacity: 1; }
+  main > section { scroll-margin-top: 52px; }
+  details.opts > summary { color: var(--dim); font-size: 0.75rem; cursor: pointer; list-style: none; letter-spacing: 0.05em; width: fit-content; }
+  details.opts > summary::-webkit-details-marker { display: none; }
+  details.opts > summary::before { content: '›'; display: inline-block; margin-right: 7px; transition: transform 0.2s; }
+  details.opts[open] > summary::before { transform: rotate(90deg); }
+  details.opts > .in { display: grid; gap: 12px; margin-top: 12px; }
+  .charttitle { color: var(--dim); font-size: 0.7rem; letter-spacing: 0.14em; text-transform: uppercase; margin-bottom: -6px; }
   @media (max-width: 520px) { .grid { grid-template-columns: auto 1fr 1fr; } .grid .lim { display: none; } }
 </style>
 </head>
@@ -114,17 +135,29 @@
     </div>
   </div>
 
-  <section class="card" id="checkin" hidden>
-    <div class="head"><h2>How are you starting?</h2><span class="note">a few seconds, then carry on</span></div>
+  <nav id="nav" aria-label="Sections">
+    <a href="#checkin">Journal</a><a href="#now">Now</a><a href="#day">Day</a><a href="#history">History</a><a href="#fitbit">Sleep and activity</a><a href="#rec-card">Recoveries</a><a href="#settings">Settings</a>
+  </nav>
+
+  <section class="card" id="checkin">
+    <div class="head"><h2 id="ci-title">Journal</h2><span class="note" id="ci-hint"></span></div>
     <div id="ci-qs"></div>
+    <textarea id="ci-note" rows="3" maxlength="20000" placeholder="Anything that might matter: meds, sleep, coffee, an event, how the day feels…" spellcheck="true"></textarea>
     <div class="row">
-      <input id="ci-note" type="text" maxlength="200" placeholder="note, if anything stands out (coffee, bad night…)" autocomplete="off">
       <button type="button" id="ci-save" class="primary" disabled>Save</button>
-      <button type="button" id="ci-skip">Skip</button>
+      <button type="button" id="ci-skip" hidden>Skip</button>
+      <span class="note">Ratings are optional. Ctrl+Enter saves.</span>
     </div>
+    <details class="opts">
+      <summary>Check-in settings</summary>
+      <div class="in pat">
+        <label><input id="ci-on" type="checkbox"> Ask at the start of a computer session</label>
+        <label>after <input id="ci-away" type="number" min="10" max="240" step="5"> min away</label>
+      </div>
+    </details>
   </section>
 
-  <section class="card">
+  <section class="card" id="now">
     <div class="live"><b id="bpm">--</b><span class="unit">bpm</span><span class="state idle" id="state">not connected</span></div>
     <div class="row">
       <button id="connect" class="primary" type="button">Connect band</button>
@@ -132,49 +165,71 @@
       <span class="status" id="status">Fitbit Air, chest strap or watch</span>
     </div>
     <div id="chart"></div>
-  </section>
-
-  <section class="card">
     <div class="grid">
       <span></span><span class="h">Baseline</span><span class="h">Now</span><span class="h lim">Alert at</span>
       <span class="k">Heart rate</span><span class="v" id="b-hr">—</span><span class="v" id="n-hr">—</span><span class="v lim" id="l-hr">—</span>
       <span class="k" id="var-k">Variability</span><span class="v" id="b-var">—</span><span class="v" id="n-var">—</span><span class="v lim" id="l-var">—</span>
     </div>
     <p class="note" id="base-note"></p>
-    <div class="field"><label for="hrDelta">Heart rate alert <output id="o-hrDelta"></output></label><input id="hrDelta" type="range" min="5" max="25" step="1"></div>
-    <div class="field"><label for="varPct">Variability alert <output id="o-varPct"></output></label><input id="varPct" type="range" min="30" max="90" step="5"></div>
-    <div class="field">
-      <label>Recovery breathing <output>seconds, used by the next recovery</output></label>
-      <div class="pat">
-        <label>in <input id="rp0" type="number" min="1" max="16" step="0.5"></label>
-        <label>hold <input id="rp1" type="number" min="0" max="16" step="0.5"></label>
-        <label>out <input id="rp2" type="number" min="1" max="16" step="0.5"></label>
-        <label>rest <input id="rp3" type="number" min="0" max="16" step="0.5"></label>
+    <div class="row"><button id="rebase" type="button">New baseline from now</button></div>
+    <details class="opts">
+      <summary>Alert limits</summary>
+      <div class="in">
+        <div class="field"><label for="hrDelta">Heart rate alert <output id="o-hrDelta"></output></label><input id="hrDelta" type="range" min="5" max="25" step="1"></div>
+        <div class="field"><label for="varPct">Variability alert <output id="o-varPct"></output></label><input id="varPct" type="range" min="30" max="90" step="5"></div>
+        <p class="note" id="var-note"></p>
       </div>
+    </details>
+  </section>
+
+  <section class="card" id="log-card" hidden>
+    <div class="h" style="color:var(--dim);font-size:.7rem;letter-spacing:.14em;text-transform:uppercase">Today's suggestions</div>
+    <ul class="log" id="log"></ul>
+  </section>
+
+  <section class="card" id="day">
+    <div class="head">
+      <h2>Day</h2>
+      <button type="button" id="day-prev" title="Day before">‹</button>
+      <button type="button" id="day-next" title="Day after">›</button>
     </div>
-    <div class="row">
-      <button id="rebase" type="button">New baseline from now</button>
-      <button id="test" type="button">Test notification</button>
-      <button id="checkin-now" type="button">Check in now</button>
+    <p class="note" id="day-empty">Nothing recorded yet.</p>
+    <div id="day-body" hidden>
+      <div class="daytitle" id="day-title"></div>
+      <div id="day-chart"></div>
+      <div id="day-act"></div>
     </div>
-    <div class="pat">
-      <label><input id="ci-on" type="checkbox"> Check-in at the start of a computer session</label>
-      <label>after <input id="ci-away" type="number" min="10" max="240" step="5"> min away</label>
+  </section>
+
+  <section class="card" id="history">
+    <div class="head">
+      <h2>History</h2>
+      <button type="button" data-range="14">14 days</button>
+      <button type="button" data-range="30">30 days</button>
+      <button type="button" data-range="90">90 days</button>
     </div>
-    <p class="note" id="var-note"></p>
-    <p class="note" id="aw-status"></p>
+    <p class="note" id="hist-empty">Each day is saved here minute by minute, along with its baseline and any suggestions.</p>
+    <div id="hist-body" hidden>
+      <div class="legend"><span><i style="background:#9fd4c4"></i>baseline</span><span><i style="background:#e8a08f"></i>median while at the computer</span><span><i style="background:rgba(228,236,230,0.6)"></i>Fitbit resting heart rate</span></div>
+      <div id="trend"></div>
+      <div class="tablewrap"><table>
+        <thead><tr><th>Day</th><th>Baseline</th><th>Variability</th><th>Median</th><th>Monitored</th><th>Above alert</th><th>Suggestions</th><th>Sleep</th><th>Resting HR</th><th>Steps</th></tr></thead>
+        <tbody id="hist-rows"></tbody>
+      </table></div>
+      <p class="note">Click a day to see it above. The range here also sets the sleep and activity charts.</p>
+    </div>
   </section>
 
   <section class="card" id="fitbit">
-    <div class="head"><h2>Fitbit and calendar</h2>
-      <button type="button" id="fit-cal" hidden>Connect calendar</button>
-      <button type="button" id="fit-sync" hidden>Fetch now</button>
-      <button type="button" id="fit-off" hidden>Disconnect</button>
-    </div>
-    <p class="note">Last night's sleep, steps, resting heart rate and HRV from your Fitbit (through the Google Health API), and when you were in meetings from your Google Calendar (times, number of people and video only, never titles). Fetched every few hours and kept with each day.</p>
+    <div class="head"><h2>Sleep and activity</h2><button type="button" id="fit-sync" hidden>Fetch now</button></div>
     <div class="status" id="fit-status"></div>
-    <details id="fit-setup">
-      <summary class="note" style="cursor:pointer">Setup (once)</summary>
+    <div id="fit-charts"></div>
+    <details id="fit-setup" class="opts">
+      <summary>Fitbit and calendar connection</summary>
+      <div class="in">
+      <p class="note">Sleep, steps, workouts, resting heart rate and HRV from your Fitbit (through the Google Health API), and when you were in meetings from your Google Calendar (times, number of people and video only, never titles). Fetched every few hours and kept with each day.</p>
+      <div class="row"><button type="button" id="fit-cal" hidden>Connect calendar</button><button type="button" id="fit-off" hidden>Disconnect</button></div>
+      <p class="note">Setup, once:</p>
       <ol class="note" style="padding-left:18px;margin:8px 0">
         <li>In <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud</a>, create a project (any name).</li>
         <li>Enable the <a href="https://console.cloud.google.com/apis/library/health.googleapis.com" target="_blank" rel="noopener">Google Health API</a>.</li>
@@ -188,49 +243,48 @@
         <label>Secret <input id="fit-secret" type="password" style="width:14em" autocomplete="off"></label>
         <button type="button" id="fit-connect" class="primary">Connect</button>
       </div>
-      <p class="note">The ID, secret and sign-in stay in this browser and are left out of the JSON export. In Testing mode Google ends the sign-in after 7 days, so you'd press Connect once a week. Publishing the app on the consent screen avoids that, if Google lets you without a review.</p>
+      <p class="note">The ID, secret and sign-in stay in this browser and are left out of the JSON export. In Testing mode Google ends the sign-in after 7 days; publishing the app on the consent screen avoids that.</p>
+      </div>
     </details>
   </section>
 
-  <section class="card" id="history">
-    <div class="head">
-      <h2>History</h2>
-      <button type="button" data-range="14">14 days</button>
-      <button type="button" data-range="30">30 days</button>
-      <button type="button" data-range="90">90 days</button>
+  <section class="card" id="rec-card">
+    <div class="head"><h2>Recoveries</h2></div>
+    <p class="note">Each suggestion you follow starts a recovery: a fixed breathing pattern until whatever was out of range has been back in range for 2 minutes. "Back in range" is when that 2-minute stretch began. Change the pattern to compare.</p>
+    <p class="note" id="rec-empty">None yet.</p>
+    <div id="rec-body">
+      <div class="tablewrap"><table>
+        <thead><tr><th>Pattern</th><th>Watching</th><th>Times</th><th>Typical time back</th><th>Ended early</th></tr></thead>
+        <tbody id="rec-sum"></tbody>
+      </table></div>
+      <div class="tablewrap"><table>
+        <thead><tr><th>When</th><th>Watching</th><th>Pattern</th><th>Heart rate</th><th>Back in range</th></tr></thead>
+        <tbody id="rec-rows"></tbody>
+      </table></div>
+    </div>
+    <details class="opts">
+      <summary>Breathing pattern</summary>
+      <div class="in field">
+        <label>Seconds, used by the next recovery</label>
+        <div class="pat">
+          <label>in <input id="rp0" type="number" min="1" max="16" step="0.5"></label>
+          <label>hold <input id="rp1" type="number" min="0" max="16" step="0.5"></label>
+          <label>out <input id="rp2" type="number" min="1" max="16" step="0.5"></label>
+          <label>rest <input id="rp3" type="number" min="0" max="16" step="0.5"></label>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <section class="card" id="settings">
+    <div class="head"><h2>Settings and data</h2></div>
+    <div class="row">
+      <button id="test" type="button">Test notification</button>
       <button type="button" id="csv">Download CSV</button>
       <button type="button" id="export" title="Settings, every day, every recovery and every reading from the band">Export all (JSON)</button>
     </div>
-    <p class="note" id="hist-empty">Each day is saved here minute by minute, along with its baseline and any suggestions.</p>
-    <div id="hist-body" hidden>
-      <div class="legend"><span><i style="background:#9fd4c4"></i>baseline</span><span><i style="background:#e8a08f"></i>median while at the computer</span><span><i style="background:rgba(228,236,230,0.6)"></i>Fitbit resting heart rate</span></div>
-      <div id="trend"></div>
-      <div class="tablewrap"><table>
-        <thead><tr><th>Day</th><th>Baseline</th><th>Variability</th><th>Median</th><th>Monitored</th><th>Above alert</th><th>Suggestions</th><th>Sleep</th><th>Resting HR</th><th>Steps</th></tr></thead>
-        <tbody id="hist-rows"></tbody>
-      </table></div>
-      <div class="daytitle" id="day-title"></div>
-      <div id="day-chart"></div>
-      <div id="day-act"></div>
-    </div>
-  </section>
-
-  <section class="card" id="rec-card" hidden>
-    <div class="head"><h2>Recoveries</h2></div>
-    <p class="note">Each suggestion you follow starts a recovery: a fixed breathing pattern until whatever was out of range has been back in range for 2 minutes. "Back in range" is when that 2-minute stretch began. Change the pattern above to compare.</p>
-    <div class="tablewrap"><table>
-      <thead><tr><th>Pattern</th><th>Watching</th><th>Times</th><th>Typical time back</th><th>Ended early</th></tr></thead>
-      <tbody id="rec-sum"></tbody>
-    </table></div>
-    <div class="tablewrap"><table>
-      <thead><tr><th>When</th><th>Watching</th><th>Pattern</th><th>Heart rate</th><th>Back in range</th></tr></thead>
-      <tbody id="rec-rows"></tbody>
-    </table></div>
-  </section>
-
-  <section class="card" id="log-card" hidden>
-    <div class="h" style="color:var(--dim);font-size:.7rem;letter-spacing:.14em;text-transform:uppercase">Today's suggestions</div>
-    <ul class="log" id="log"></ul>
+    <p class="note">Everything stays in this browser and is kept for good. The CSV has every minute in the History range; the JSON export has everything, including raw band readings.</p>
+    <p class="note" id="aw-status"></p>
   </section>
 </main>
 <div id="guide" hidden>
