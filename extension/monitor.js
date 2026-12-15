@@ -3,6 +3,8 @@
 // variability drops past the chosen limits. Every day is kept per minute for the history below.
 const $ = id => document.getElementById(id);
 const BASE_MS = 5 * 60 * 1000;       // baseline length
+const BASE_SETTLE = 2 * 60 * 1000;   // a baseline taken as you sit down skips this long first: heart rate is still settling
+const SETTLE_REASONS = ['back', 'new day', 'chrome start', 'first'];
 const HR_WIN = 2 * 60 * 1000;        // "now" heart rate: mean of the last 2 minutes
 const VAR_WIN = 3 * 60 * 1000;       // "now" variability: the last 3 minutes
 const KEEP = 20 * 60 * 1000;
@@ -239,9 +241,11 @@ function flushRaw() {
 addEventListener('pagehide', flushRaw);
 
 // ---- baseline and comparison
-async function startBaseline(reason = 'manual') {
+// baseline.start is when measuring begins; for a baseline taken as you sit down that is BASE_SETTLE from now
+async function startBaseline(reason = 'manual', settle = SETTLE_REASONS.includes(reason)) {
   chrome.notifications.clear('baseline');
-  baseline = { start: Date.now(), done: false, day: dayKey(Date.now()), reason };
+  const now = Date.now();
+  baseline = { start: now + (settle ? BASE_SETTLE : 0), asked: now, done: false, day: dayKey(now), reason };
   await store.set({ baseline });
   render();
 }
@@ -283,7 +287,7 @@ function baselineNotice(done) {
   const why = BASE_WHY[baseline.reason];
   chrome.notifications.create('baseline', done
     ? { type: 'basic', iconUrl: 'icon-128.png', title: 'Baseline set', message: `${Math.round(baseline.hr)} bpm. Carry on as you were.`, silent: true, priority: -1 }
-    : { type: 'basic', iconUrl: 'icon-128.png', title: 'Measuring a new baseline', message: `${why ? why[0].toUpperCase() + why.slice(1) + ', so ' : ''}the next 5 minutes set your resting level. Sit back and breathe easy.`, silent: true });
+    : { type: 'basic', iconUrl: 'icon-128.png', title: 'Measuring a new baseline', message: `${why ? why[0].toUpperCase() + why.slice(1) + ', so ' : ''}${Date.now() < baseline.start ? 'after 2 minutes to settle, ' : ''}the next 5 minutes set your resting level. Sit back and breathe easy.`, silent: true });
   if (done) setTimeout(() => chrome.notifications.clear('baseline'), 15000);
 }
 
@@ -294,7 +298,7 @@ async function evaluate() {
   if (!baseline.done) {
     if (guideOpen) return render();          // paused while breathing; it starts over when the guide closes
     const pts = samples.filter(p => p.t >= baseline.start);
-    if (pts.length && !baseline.told && baseline.reason !== 'manual') { baseline.told = true; store.set({ baseline }); baselineNotice(false); }
+    if (samples.some(p => p.t >= (baseline.asked ?? baseline.start)) && !baseline.told && baseline.reason !== 'manual') { baseline.told = true; store.set({ baseline }); baselineNotice(false); }
     if (!pts.length || now - Math.max(baseline.start, pts[0].t) < BASE_MS) return render();
     if (!covered(pts, BASE_MS)) { baseline.start = now; return render(); }   // too many gaps: start over
     const kind = pts.filter(p => p.rr.length).length > pts.length * 0.8 ? 'rmssd' : 'stv';
@@ -377,7 +381,8 @@ function render(cur) {
   else if (!connected) { st.textContent = 'not connected'; st.className = 'state idle'; }
   else if (!baseline?.done) {
     const left = baseline ? Math.max(0, BASE_MS - (Date.now() - baseline.start)) : BASE_MS;
-    st.textContent = `learning baseline · ${Math.ceil(left / 60000)} min`; st.className = 'state idle';
+    st.textContent = baseline && Date.now() < baseline.start ? `settling · baseline in ${Math.ceil(left / 60000)} min` : `learning baseline · ${Math.ceil(left / 60000)} min`;
+    st.className = 'state idle';
   } else if (cur && (cur.hrHigh || cur.varLow)) { st.textContent = cur.hrHigh ? 'heart rate up' : 'variability down'; st.className = 'state warn'; }
   else { st.textContent = 'within your baseline'; st.className = 'state ok'; }
   if (connected && device) status(`${device.name || 'Band'} · ${samples.some(p => p.rr.length) ? 'beat intervals' : 'heart rate only'}`);
@@ -474,7 +479,7 @@ async function closeGuide() {
     await saveDay(rec); renderHistory();
   }
   // a baseline that was being measured is started over: one taken while breathing would be too low
-  if (baseline && !baseline.done) await startBaseline(baseline.reason);
+  if (baseline && !baseline.done) await startBaseline(baseline.reason, false);   // you've been sitting: no settling needed
 }
 const guidePost = msg => guideFrame?.contentWindow?.postMessage(msg, APP_ORIGIN);
 function guideSend(dv) {
@@ -1485,11 +1490,14 @@ function renderRecoveries() {
 }
 
 // everything kept, for analysis elsewhere: settings, every day, every recovery and every raw reading
-async function exportAll() {
+async function exportBlob() {
   await flushRaw();
   const all = await chrome.storage.local.get(null);
   delete all.fitbitAuth;                       // client secret and tokens stay out of the file
-  const blob = new Blob([JSON.stringify({ exported: new Date().toISOString(), format: 'breathfold-monitor-1', ...all })], { type: 'application/json' });
+  return { all, blob: new Blob([JSON.stringify({ exported: new Date().toISOString(), format: 'breathfold-monitor-1', ...all })], { type: 'application/json' }) };
+}
+async function exportAll() {
+  const { blob } = await exportBlob();
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: `breathfold-monitor-all-${dayKey(Date.now())}.json` });
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
@@ -1518,3 +1526,103 @@ function downloadCSV() {
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: `breathfold-monitor-${dayKey(Date.now())}.csv` });
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
+
+// ---- weekly backup to a folder you pick once (e.g. Documents\journaling). Chrome only lets a page write to a
+// folder chosen in its own folder picker; the choice is kept in IndexedDB (chrome.storage can't hold it).
+// Each backup is a full JSON export, plus the journal as a readable Markdown file. The last BACKUP_KEEP
+// backups are kept; older breathfold-backup-*.json files in that folder are removed.
+const BACKUP_EVERY = 7 * 24 * 3600e3, BACKUP_KEEP = 4;
+let backupBusy = false;
+function idb(mode, fn) {
+  return new Promise((res, rej) => {
+    const open = indexedDB.open('breathfold', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('kv');
+    open.onerror = () => rej(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction('kv', mode), req = fn(tx.objectStore('kv'));
+      tx.oncomplete = () => res(req?.result); tx.onerror = () => rej(tx.error);
+    };
+  });
+}
+const backupDir = () => idb('readonly', st => st.get('backupDir'));
+function journalMarkdown(all) {
+  const out = ['# Breathfold journal', '', `_Written by the Breathfold Monitor on ${new Date().toLocaleString()}. Newest day first._`, ''];
+  const days = Object.keys(all).filter(k => k.startsWith('d:')).sort().reverse();
+  for (const k of days) {
+    const list = (all[k].checkins || []).filter(c => !c.skipped).sort((a, b) => (a.answered || a.t) - (b.answered || b.t));
+    if (!list.length) continue;
+    out.push(`## ${k.slice(2)}`, '');
+    for (const c of list) {
+      const bits = CHECKIN_Q.filter(([q]) => c[q] != null).map(([q, l]) => `${l.toLowerCase()} ${c[q]}`);
+      if (c.hr) bits.push(`${c.hr} bpm`);
+      if (c.reason !== 'journal') bits.push('start of session');
+      out.push(`- **${clock(c.answered || c.t)}**${bits.length ? ' · ' + bits.join(' · ') : ''}`);
+      if (c.note) out.push(...c.note.split('\n').map(l => '  ' + l));
+    }
+    out.push('');
+  }
+  return out.join('\n');
+}
+async function writeFile(dir, name, data) {
+  const f = await dir.getFileHandle(name, { create: true });
+  const w = await f.createWritable();
+  await w.write(data); await w.close();
+}
+async function runBackup(interactive) {
+  if (backupBusy) return;
+  const dir = await backupDir().catch(() => null);
+  if (!dir) return renderBackup();
+  let perm = await dir.queryPermission({ mode: 'readwrite' });
+  if (perm !== 'granted' && interactive) perm = await dir.requestPermission({ mode: 'readwrite' });
+  if (perm !== 'granted') {
+    const { backupAsked = 0 } = await store.get('backupAsked');
+    if (Date.now() - backupAsked > 24 * 3600e3) {
+      await store.set({ backupAsked: Date.now() });
+      chrome.notifications.create('backup', { type: 'basic', iconUrl: 'icon-128.png', title: 'Backup waiting',
+        message: 'Chrome needs your OK to write to the backup folder. Open the monitor and click "Allow backup".', priority: 1 });
+    }
+    return renderBackup('needs permission');
+  }
+  backupBusy = true; renderBackup('backing up…');
+  try {
+    const { blob, all } = await exportBlob();
+    const day = dayKey(Date.now());
+    await writeFile(dir, `breathfold-backup-${day}.json`, blob);
+    await writeFile(dir, 'breathfold-journal.md', journalMarkdown(all));
+    const old = [];
+    for await (const [name, h] of dir.entries()) if (h.kind === 'file' && /^breathfold-backup-\d{4}-\d{2}-\d{2}\.json$/.test(name)) old.push(name);
+    for (const name of old.sort().reverse().slice(BACKUP_KEEP)) await dir.removeEntry(name).catch(() => {});
+    await store.set({ backupLast: Date.now(), backupErr: null });
+  } catch (e) {
+    await store.set({ backupErr: String(e.message || e) });
+  } finally { backupBusy = false; }
+  renderBackup();
+}
+async function backupCheck() {
+  const { backupLast = 0 } = await store.get('backupLast');
+  if (Date.now() - backupLast >= BACKUP_EVERY) runBackup(false); else renderBackup();
+}
+async function renderBackup(state) {
+  const dir = await backupDir().catch(() => null);
+  const { backupLast, backupErr } = await store.get(['backupLast', 'backupErr']);
+  const perm = dir ? await dir.queryPermission({ mode: 'readwrite' }) : null;
+  $('bk-choose').textContent = dir ? 'Change folder…' : 'Choose backup folder…';
+  $('bk-now').hidden = !dir;
+  $('bk-now').textContent = dir && perm !== 'granted' ? 'Allow backup' : 'Back up now';
+  const when = t => new Date(t).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
+  $('bk-status').textContent = !dir ? 'No backup folder yet. Pick one (for example Documents\\journaling) and a backup is written every week.'
+    : state === 'backing up…' ? `Backing up to ${dir.name}…`
+    : `Weekly backup to “${dir.name}”. ` + (backupLast ? `Last: ${when(backupLast)}, next: ${when(backupLast + BACKUP_EVERY)}.` : 'None yet.')
+      + (perm !== 'granted' ? ' Chrome needs your OK again: click “Allow backup”.' : '')
+      + (backupErr ? ` Last try failed: ${backupErr}` : '');
+}
+$('bk-choose').addEventListener('click', async () => {
+  try {
+    const dir = await showDirectoryPicker({ id: 'breathfold-backup', mode: 'readwrite', startIn: 'documents' });
+    await idb('readwrite', st => st.put(dir, 'backupDir'));
+    await runBackup(true);
+  } catch (e) { if (e.name !== 'AbortError') $('bk-status').textContent = 'Could not use that folder: ' + e.message; }
+});
+$('bk-now').addEventListener('click', () => runBackup(true));
+backupCheck();
+setInterval(backupCheck, 3600e3);
