@@ -56,6 +56,13 @@
   svg { width: 100%; height: auto; display: block; }
   ul.log { list-style: none; margin: 0; padding: 0; color: var(--dim); font-size: 0.75rem; }
   ul.log li { padding: 4px 0; border-top: 1px solid var(--hair); }
+  .felts { display: inline-flex; gap: 4px; margin-left: 8px; align-items: center; flex-wrap: wrap; }
+  .felts span { color: var(--dim); margin-right: 2px; }
+  button.felt { padding: 1px 8px; font-size: 0.68rem; letter-spacing: 0.02em; }
+  button.felt.on { background: rgba(159, 212, 196, 0.2); }
+  .ins { padding: 8px 0; border-top: 1px solid var(--hair); }
+  .ins .k { color: var(--dim); font-size: 0.62rem; letter-spacing: 0.14em; text-transform: uppercase; margin-bottom: 3px; }
+  .ins .note { color: var(--moon); opacity: 0.85; }
   .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .head h2 { margin: 0 auto 0 0; font: italic 400 1.4rem var(--font-word); }
   button.on { border-color: var(--glow); color: var(--glow); }
@@ -136,7 +143,7 @@
   </div>
 
   <nav id="nav" aria-label="Sections">
-    <a href="#checkin">Journal</a><a href="#now">Now</a><a href="#day">Day</a><a href="#history">History</a><a href="#fitbit">Sleep and activity</a><a href="#rec-card">Recoveries</a><a href="#settings">Settings</a>
+    <a href="#checkin">Journal</a><a href="#now">Now</a><a href="#day">Day</a><a href="#history">History</a><a href="#insights">Insights</a><a href="#fitbit">Sleep and activity</a><a href="#rec-card">Recoveries</a><a href="#settings">Settings</a>
   </nav>
 
   <section class="card" id="checkin">
@@ -183,7 +190,7 @@
   </section>
 
   <section class="card" id="log-card" hidden>
-    <div class="h" style="color:var(--dim);font-size:.7rem;letter-spacing:.14em;text-transform:uppercase">Today's suggestions</div>
+    <div class="h" style="color:var(--dim);font-size:.7rem;letter-spacing:.14em;text-transform:uppercase">Today's suggestions <span style="text-transform:none;letter-spacing:0">· was each one right? It helps tune the limits</span></div>
     <ul class="log" id="log"></ul>
   </section>
 
@@ -218,6 +225,18 @@
       </table></div>
       <p class="note">Click a day to see it above. The range here also sets the sleep and activity charts.</p>
     </div>
+  </section>
+
+  <section class="card" id="insights">
+    <div class="head">
+      <h2>Insights</h2>
+      <button type="button" data-irange="14">14 days</button>
+      <button type="button" data-irange="30">30 days</button>
+      <button type="button" data-irange="90">90 days</button>
+    </div>
+    <p class="note" id="ins-empty">Patterns show here once there are a few weeks of data: whether suggestions matched how you felt, sleep against the day after, meetings, what you were doing before suggestions, and your tension ratings against your heart rate.</p>
+    <div id="ins-body"></div>
+    <p class="note">Simple averages over the range, worked out in this tab; nothing is sent anywhere. Same range as History.</p>
   </section>
 
   <section class="card" id="fitbit">

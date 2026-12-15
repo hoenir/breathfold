@@ -36,6 +36,8 @@ let userActive = true;
 let awaySince = null;                // when you left the computer (idle or locked), while away
 let backAt = 0;                      // when you last came back to it
 let lastHeld = 0;
+let lastData = 0;                    // when the band last sent a reading
+let knownDevice = false;             // a band was chosen before (so silence means it is out of reach)
 
 const mean = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : null;
 const sd = a => { const m = mean(a); return a.length > 1 ? Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1)) : null; };
@@ -90,6 +92,7 @@ function onData(e) {
   const { bpm, rr } = parse(e.target.value);
   if (!(bpm > 0)) return;
   const t = Date.now();
+  lastData = t;
   samples.push({ t, bpm, rr });
   rawBuf.push([t, bpm, ...rr.map(Math.round)]);
   while (samples.length && samples[0].t < t - KEEP) samples.shift();
@@ -152,7 +155,7 @@ function onDisconnect() {
     if (connected || !device) return;
     if (Date.now() < pausedUntil) { retryTimer = setTimeout(retry, pausedUntil - Date.now() + 1000); return; }
     status('Signal lost, reconnecting…');
-    try { await attach(); } catch (e) { status('Band not reachable; trying again every 30 s'); retryTimer = setTimeout(retry, 30000); }
+    try { await attach(); } catch (e) { status(`Band not reachable${lastData ? ` since ${clock(lastData)}` : ''}; trying again every 30 s`); retryTimer = setTimeout(retry, 30000); }
   };
   retryTimer = setTimeout(retry, 3000);
 }
@@ -161,6 +164,7 @@ function onDisconnect() {
 async function autoReconnect() {
   const { deviceId } = await store.get('deviceId');
   if (!deviceId) return;
+  knownDevice = true;
   if (navigator.bluetooth.getDevices) {
     try {
       const known = await navigator.bluetooth.getDevices();
@@ -196,6 +200,7 @@ async function saveDay(rec = today) {
   }
   await store.set(set);
   histCache.set(rec.day, rec);
+  markDirty(rec.day);
 }
 // make sure `today` is the current day; the old one is saved as it closes
 async function ensureToday() {
@@ -365,6 +370,10 @@ function status(msg) { $('status').textContent = msg; }
 function render(cur) {
   const live = connected && samples.length && Date.now() - samples[samples.length - 1].t < 20000;
   const paused = Date.now() < pausedUntil;
+  // a band that was chosen, isn't released or switched off here, and has gone quiet: out of range, or busy elsewhere
+  const expecting = !stopped && !paused && (!!device || knownDevice);
+  const since_ = () => lastData ? (dayKey(lastData) === dayKey(Date.now()) ? clock(lastData) : dayLabel(dayKey(lastData)) + ' ' + clock(lastData)) : 'Chrome started';
+  const silent = expecting && !live && (!lastData || Date.now() - lastData > 60000);
   $('connect').textContent = connected ? 'Disconnect' : 'Connect band';
   // Recover: lit while something is out of range, or for half an hour after a suggestion you haven't followed
   const recent = today?.alerts.filter(a => Date.now() - a.t < COOLDOWN && !a.opened).slice(-1)[0];
@@ -378,7 +387,8 @@ function render(cur) {
 
   const st = $('state');
   if (paused) { st.textContent = `released until ${clock(pausedUntil)}`; st.className = 'state idle'; }
-  else if (!connected) { st.textContent = 'not connected'; st.className = 'state idle'; }
+  else if (!connected) { st.textContent = expecting && lastData ? `no heart rate since ${since_()}` : 'not connected'; st.className = 'state idle'; }
+  else if (!live) { st.textContent = `connected, but no readings since ${since_()}`; st.className = 'state idle'; }
   else if (!baseline?.done) {
     const left = baseline ? Math.max(0, BASE_MS - (Date.now() - baseline.start)) : BASE_MS;
     st.textContent = baseline && Date.now() < baseline.start ? `settling · baseline in ${Math.ceil(left / 60000)} min` : `learning baseline · ${Math.ceil(left / 60000)} min`;
@@ -411,14 +421,16 @@ function render(cur) {
   $('o-varPct').textContent = `below ${settings.varPct}% of baseline`;
 
   // toolbar badge: live bpm, ember when over the limit
-  chrome.action.setBadgeText({ text: live ? String(samples[samples.length - 1].bpm) : '' });
-  chrome.action.setBadgeBackgroundColor({ color: cur && (cur.hrHigh || cur.varLow) ? '#c9735f' : '#2c5a52' });
-  chrome.action.setTitle({ title: live ? `Breathfold Monitor · ${samples[samples.length - 1].bpm} bpm` : 'Breathfold Monitor' });
+  // toolbar badge: live bpm, ember when over the limit; a grey "!" when the band has gone quiet
+  chrome.action.setBadgeText({ text: live ? String(samples[samples.length - 1].bpm) : silent ? '!' : '' });
+  chrome.action.setBadgeBackgroundColor({ color: live ? (cur && (cur.hrHigh || cur.varLow) ? '#c9735f' : '#2c5a52') : '#6d7775' });
+  chrome.action.setTitle({ title: live ? `Breathfold Monitor · ${samples[samples.length - 1].bpm} bpm` : silent ? `Breathfold Monitor · no heart rate since ${since_()}` : 'Breathfold Monitor' });
 
   $('chart').innerHTML = chart(cur);
   const alerts = today?.day === dayKey(Date.now()) ? today.alerts : [];
   $('log-card').hidden = !alerts.length;
-  $('log').innerHTML = alerts.slice().reverse().map(l => `<li>${clock(l.t)} · ${l.why}${l.opened ? ' · opened Breathfold' : l.snoozed ? ' · not now' : ''}</li>`).join('');
+  const logHtml = alerts.slice().reverse().map(alertRow).join('');
+  if ($('log').dataset.html !== logHtml) { $('log').innerHTML = logHtml; $('log').dataset.html = logHtml; }
 }
 
 // last 20 minutes: 10-second means, with the baseline and the alert line
@@ -496,7 +508,24 @@ addEventListener('message', e => {
     if (guideWant) { const w = guideWant; guideWant = null; startRecovery(w); }
   } else if (type === 'breathfold-recover-begin') startRecovery({ source: 'guide' });
   else if (type === 'breathfold-recover-end' && recovery && !recovery.done) finishRecovery(true);
+  else if (type === 'breathfold-session') keepSession(e.data.entry);
 });
+// a session finished in the guide (any kind but recovery, which is kept above): kept with its day, so it is in
+// the history and the backups. Only plain numbers and short strings are taken from the frame.
+async function keepSession(x) {
+  if (!x || typeof x !== 'object') return;
+  const t = Date.parse(x.t);
+  if (!(t > 0)) return;
+  const num = v => typeof v === 'number' && isFinite(v) ? v : null, str = v => typeof v === 'string' ? v.slice(0, 40) : null;
+  const entry = { t, kind: str(x.kind), pattern: str(x.pattern), min: num(x.m), hrBefore: num(x.hb), hrAfter: num(x.ha),
+    swing: num(x.sw), rmssdBefore: num(x.b), rmssdAfter: num(x.a), drop5: num(x.d5), to10: num(x.t10), rateStart: num(x.r0), rateEnd: num(x.r1),
+    trace: Array.isArray(x.trace) ? x.trace.slice(0, 2000).filter(p => Array.isArray(p) && p.length === 2 && p.every(n => typeof n === 'number')) : [] };
+  for (const k of Object.keys(entry)) if (entry[k] == null) delete entry[k];
+  const day = dayKey(t), rec = day === (await ensureToday()).day ? today : (histCache.get(day) || await loadDay(day));
+  if ((rec.sessions ||= []).some(s => s.t === t)) return;
+  rec.sessions.push(entry);
+  await saveDay(rec); renderHistory();
+}
 // Breathe: while something is out of range it starts a recovery; otherwise the guide opens as it was left
 // Breathe opens the guide as it was left; Recover starts a recovery (for a missed or ignored suggestion, too)
 $('breathe').addEventListener('click', () => openGuide());
@@ -1155,6 +1184,7 @@ function dayJournal(rec) {
   $('hrDelta').value = settings.hrDelta; $('varPct').value = settings.varPct;
   settings.recoverPattern.forEach((v, i) => { $('rp' + i).value = v; });
   today = await loadDay(dayKey(Date.now()));
+  if (today.min.length) lastData = (today.min[today.min.length - 1][0] + 1) * 60000;
   // a fresh Chrome start (or none yet) means a fresh baseline; a reload of this tab keeps the current one
   if (!running || !s.baseline) await startBaseline(running ? 'first' : 'chrome start'); else baseline = s.baseline;
   $('ci-on').checked = settings.checkin; $('ci-away').value = settings.checkinAway;
@@ -1200,6 +1230,7 @@ async function initHistory() {
     for (const k in got) histCache.set(got[k].day, got[k]);
   }
   document.querySelectorAll('[data-range]').forEach(b => b.addEventListener('click', () => { range = +b.dataset.range; renderHistory(); }));
+  document.querySelectorAll('[data-irange]').forEach(b => b.addEventListener('click', () => { range = +b.dataset.irange; renderHistory(); }));
   $('csv').addEventListener('click', downloadCSV);
   $('hist-rows').addEventListener('click', e => { const tr = e.target.closest('tr[data-day]'); if (tr) { selDay = tr.dataset.day; renderHistory(); $('day').scrollIntoView({ behavior: 'smooth' }); } });
   const step = dir => { const days = inRange(), i = days.indexOf(selDay) + dir; if (days[i]) { selDay = days[i]; renderHistory(); } };
@@ -1247,9 +1278,11 @@ function renderHistory() {
   if (!$('hist-rows')) return;
   const days = inRange(), sums = days.map(d => daySummary(histCache.get(d)));
   document.querySelectorAll('[data-range]').forEach(b => b.classList.toggle('on', +b.dataset.range === range));
+  document.querySelectorAll('[data-irange]').forEach(b => b.classList.toggle('on', +b.dataset.irange === range));
   $('hist-empty').hidden = $('day-empty').hidden = days.length > 0;
   $('hist-body').hidden = $('day-body').hidden = !days.length;
   renderRecoveries();
+  renderInsights();
   $('fit-charts').innerHTML = fitCharts();
   if (!days.length) return;
 
@@ -1269,7 +1302,7 @@ function renderHistory() {
   const rec = histCache.get(selDay);
   $('day-title').textContent = dayLabel(selDay, true);
   $('day-chart').innerHTML = dayDetailSVG(rec) || '<p class="note">No heart-rate data on this day.</p>';
-  $('day-act').innerHTML = dayJournal(rec) + dayFit(rec) + dayCal(rec) + dayActivity(rec);
+  $('day-act').innerHTML = dayAlerts(rec) + dayJournal(rec) + daySessions(rec) + dayFit(rec) + dayCal(rec) + dayActivity(rec);
   document.querySelectorAll('#hist-rows tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.day === selDay));
   const at = days.indexOf(selDay);
   $('day-prev').disabled = at <= 0; $('day-next').disabled = at < 0 || at >= days.length - 1;
@@ -1489,6 +1522,168 @@ function renderRecoveries() {
     <td>${r.early ? 'ended early' : r.backAfter != null ? mmss(r.backAfter) : '—'}</td></tr>`).join('');
 }
 
+// ---- was a suggestion right? Your answer is kept on the suggestion (`felt`), and the insights below use it to
+// show whether the limits suit you
+const FELT = [['stress', 'stressed'], ['moved', 'just moved'], ['other', 'coffee or other']];
+function alertRow(a) {
+  const btns = FELT.map(([k, l]) => `<button type="button" class="felt${a.felt === k ? ' on' : ''}" data-alert="${a.t}" data-felt="${k}">${l}</button>`).join('');
+  return `<li>${clock(a.t)} · ${a.why}${a.opened ? ' · opened Breathfold' : a.snoozed ? ' · not now' : ''}<span class="felts">${a.felt ? '' : '<span>was it?</span>'}${btns}</span></li>`;
+}
+function dayAlerts(rec) {
+  return rec.alerts.length ? `<ul class="log">${rec.alerts.map(alertRow).join('')}</ul>` : '';
+}
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button.felt');
+  if (!b) return;
+  const t = +b.dataset.alert, day = dayKey(t);
+  const rec = day === today?.day ? today : histCache.get(day);
+  const a = rec?.alerts.find(x => x.t === t);
+  if (!a) return;
+  a.felt = a.felt === b.dataset.felt ? undefined : b.dataset.felt;   // a second click takes it back
+  if (!a.felt) delete a.felt;
+  await saveDay(rec);
+  insKey = ''; render(baseline?.done && connected ? current() : null); renderHistory();
+});
+
+// breathing sessions finished in the guide (recoveries are listed in their own card)
+const SESSION_KIND = { adaptive: 'Settle heart rate', justrest: 'Just rest', pattern: 'Breathing' };
+function daySessions(rec) {
+  const ss = rec.sessions || [];
+  if (!ss.length) return '';
+  return `<p class="note">Breathing: ${ss.map(x => `${clock(x.t)} ${SESSION_KIND[x.kind] || 'Breathing'}${x.kind === 'pattern' && x.pattern && x.pattern !== 'pattern' ? ` (${esc(x.pattern)})` : ''}${x.min != null ? ` ${Math.round(x.min)} min` : ''}${x.hrBefore != null && x.hrAfter != null ? `, ${x.hrBefore} → ${x.hrAfter} bpm` : ''}`).join(' · ')}</p>`;
+}
+
+// ---- insights: plain arithmetic over the History range, done here; nothing leaves this computer. Each part
+// shows only once there is enough data for it to mean something.
+let insKey = '', insAt = 0;
+const plus = v => (v >= 0 ? '+' : '−') + Math.abs(Math.round(v));
+const pct = (a, b) => b ? Math.round(a / b * 100) : 0;
+function corr(xs, ys) {
+  const mx = mean(xs), my = mean(ys);
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < xs.length; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; syy += (ys[i] - my) ** 2; }
+  return sxx && syy ? sxy / Math.sqrt(sxx * syy) : null;
+}
+const overBase = (rec, t, hr) => { const b = baseAt(rec, t / 60000); return b && hr != null ? hr - b.hr : null; };
+function insights(days) {
+  const recs = days.map(d => histCache.get(d)).filter(Boolean), out = [];
+
+  // suggestions, and what you said they were
+  const alerts = recs.flatMap(r => r.alerts.map(a => ({ ...a, over: a.type === 'hr' ? overBase(r, a.t, a.hr) : null })));
+  if (alerts.length) {
+    const ans = alerts.filter(a => a.felt), lines = [];
+    lines.push(`${alerts.length} suggestion${alerts.length > 1 ? 's' : ''}, ${ans.length} answered${ans.length ? ': ' + FELT.map(([k, l]) => [ans.filter(a => a.felt === k).length, l]).filter(([n]) => n).map(([n, l]) => `${n} ${l}`).join(', ') : ''}.`);
+    const st = ans.filter(a => a.felt === 'stress' && a.over != null).map(a => a.over);
+    const no = ans.filter(a => a.felt !== 'stress' && a.over != null).map(a => a.over);
+    if (st.length && no.length) lines.push(`Heart rate over baseline when they came: typically ${plus(median(st))} bpm when you were stressed, ${plus(median(no))} when you weren't.`);
+    if (ans.length >= 5) {
+      if (!ans.some(a => a.felt === 'stress')) lines.push('None of the answered ones was stress. The limits may be too tight; try raising the heart-rate limit under Alert limits.');
+      else if (st.length && no.length) {
+        const keep = Math.floor(Math.min(...st)), gone = no.filter(o => o < keep).length;
+        if (keep > settings.hrDelta && gone) lines.push(`A heart-rate limit of +${keep} bpm (now +${settings.hrDelta}) would have skipped ${gone} of the ${no.length} that weren't stress, and still caught every one that was.`);
+        else if (pct(ans.filter(a => a.felt === 'stress').length, ans.length) >= 70) lines.push('Most were right: the limits look about right.');
+      }
+    } else lines.push('Answer a few more (stressed, just moved, other: under Today\'s suggestions or in the day view) to see whether the limits suit you.');
+    const held = recs.flatMap(r => r.held || []);
+    if (held.length) lines.push(`${held.length} more held back because you had just come back or weren't using the computer (probably movement).`);
+    out.push({ title: 'Suggestions', lines });
+  }
+
+  // sleep and the day after (Fitbit's night is the one before the day it's filed under)
+  const sl = recs.filter(r => r.fit?.sleep?.asleep != null && r.min.length >= 60);
+  if (sl.length >= 6) {
+    const cut = median(sl.map(r => r.fit.sleep.asleep));
+    const group = g => {
+      const base = mean(g.filter(r => r.bases[0]).map(r => r.bases[0].hr)), med = mean(g.map(r => median(r.min.map(m => m[1]))));
+      const al = mean(g.map(r => r.alerts.length)), rhr = mean(g.filter(r => r.fit.rhr != null).map(r => r.fit.rhr));
+      return [base != null ? `first baseline ${Math.round(base)} bpm` : '', med != null ? `median ${Math.round(med)} bpm at the computer` : '', rhr != null ? `resting ${Math.round(rhr)} bpm` : '', `${al.toFixed(1)} suggestions a day`].filter(Boolean).join(', ');
+    };
+    const lo = sl.filter(r => r.fit.sleep.asleep < cut), hi = sl.filter(r => r.fit.sleep.asleep >= cut);
+    if (lo.length >= 3 && hi.length >= 3) out.push({ title: 'Sleep and the day after', lines: [
+      `After nights under ${dur(Math.round(cut))} (${lo.length} days): ${group(lo)}.`,
+      `After ${dur(Math.round(cut))} or more (${hi.length} days): ${group(hi)}.`] });
+  }
+
+  // meetings against the rest of the day, by weekday
+  const wk = new Map();
+  for (const r of recs) {
+    if (!r.cal?.length || !r.min.length) continue;
+    const mins = new Set();
+    for (const e of r.cal.filter(isMeeting)) for (let k = Math.floor(e.start / 60000); k < Math.ceil(e.end / 60000); k++) mins.add(k);
+    const wd = new Date(r.day + 'T12:00').getDay(), w = wk.get(wd) || { in: [], out: [], days: 0 };
+    w.days++;
+    for (const [k, v] of r.min) (mins.has(k) ? w.in : w.out).push(v);
+    wk.set(wd, w);
+  }
+  const allIn = [...wk.values()].flatMap(w => w.in), allOut = [...wk.values()].flatMap(w => w.out);
+  if (allIn.length >= 30 && allOut.length >= 30) {
+    const lines = [`In meetings your heart rate is typically ${Math.round(median(allIn))} bpm, ${Math.round(median(allOut))} the rest of the time at the computer (${plus(median(allIn) - median(allOut))}).`];
+    const by = [1, 2, 3, 4, 5, 6, 0].filter(d => wk.get(d)?.in.length >= 15).map(d => {
+      const w = wk.get(d), name = new Date(2026, 0, 4 + d).toLocaleDateString([], { weekday: 'short' });
+      return `${name} ${dur(Math.round(w.in.length / w.days))} a day in meetings, ${Math.round(median(w.in))} vs ${Math.round(median(w.out))}`;
+    });
+    if (by.length > 1) lines.push(by.join(' · '));
+    out.push({ title: 'Meetings', lines });
+  }
+
+  // where you were in the 10 minutes before each suggestion, against how you spend your time overall
+  if (alerts.length >= 3) {
+    const before = new Map(), overall = new Map();
+    const add = (m, k, v) => m.set(k, (m.get(k) || 0) + v);
+    const skip = /^(chrome|msedge|breathfold-monitor|none|new tab)$/i;
+    for (const r of recs) {
+      const ks = r.alerts.map(a => Math.floor(a.t / 60000));
+      const near = k => ks.some(a => k >= a - 10 && k < a);
+      for (const a of r.act || []) for (const [site, sec] of Object.entries(a.sites)) if (!skip.test(site)) { add(overall, site, sec); if (near(a.k)) add(before, site, sec); }
+      for (const [k, row] of r.aw || []) for (const [app, sec] of Object.entries(row)) if (!skip.test(app)) { add(overall, app, sec); if (near(k)) add(before, app, sec); }
+    }
+    const tb = [...before.values()].reduce((x, y) => x + y, 0), to = [...overall.values()].reduce((x, y) => x + y, 0);
+    const top = [...before].map(([k, v]) => [k, pct(v, tb), pct(overall.get(k), to)]).filter(([, b, o]) => b >= 10 && b >= o * 1.5).sort((a, b) => b[1] - a[1]).slice(0, 4);
+    if (tb >= 600 && top.length) out.push({ title: 'Before suggestions', lines: [
+      `In the 10 minutes before a suggestion you were more often in ${top.map(([k, b, o]) => `${esc(k)} (${b}% of that time, ${o}% overall)`).join(', ')}.`] });
+  }
+
+  // how tense you said you were, against your heart rate then
+  const ci = recs.flatMap(r => (r.checkins || []).filter(c => !c.skipped && c.tension != null && c.hr != null).map(c => ({ ten: c.tension, over: overBase(r, c.answered || c.t, c.hr) }))).filter(c => c.over != null);
+  if (ci.length >= 6) {
+    const lines = [], grp = [[1, 2, 'calm (1–2)'], [3, 3, 'middle (3)'], [4, 5, 'tense (4–5)']];
+    lines.push('Heart rate over baseline when you wrote: ' + grp.map(([a, b, l]) => { const g = ci.filter(c => c.ten >= a && c.ten <= b); return g.length ? `${l} ${plus(median(g.map(c => c.over)))} bpm (${g.length})` : ''; }).filter(Boolean).join(' · ') + '.');
+    const r = ci.length >= 8 ? corr(ci.map(c => c.ten), ci.map(c => c.over)) : null;
+    if (r != null) lines.push(r >= 0.3 ? 'Your tension ratings and heart rate move together: the heart-rate alerts track what you feel.'
+      : r <= -0.15 ? 'Oddly, your heart rate tends to be lower when you rate yourself tense: for you, heart rate may not be the best sign of stress.'
+      : 'So far your tension ratings and heart rate barely move together: heart rate alone may miss what you feel, or catch things you don\'t.');
+    out.push({ title: 'Tension and heart rate', lines });
+  }
+
+  // breathing
+  const recov = recs.flatMap(r => r.recoveries || []), sess = recs.flatMap(r => r.sessions || []);
+  if (recov.length || sess.length) {
+    const back = recov.filter(r => !r.early && r.backAfter != null).map(r => r.backAfter);
+    const drops = sess.filter(x => x.hrBefore != null && x.hrAfter != null).map(x => x.hrBefore - x.hrAfter);
+    out.push({ title: 'Breathing', lines: [[
+      recov.length ? `${recov.length} recover${recov.length > 1 ? 'ies' : 'y'}${back.length ? `, typically back in range after ${mmss(median(back))}` : ''}` : '',
+      sess.length ? `${sess.length} other session${sess.length > 1 ? 's' : ''}${drops.length ? `, heart rate typically ${plus(-median(drops))} bpm from before to after` : ''}` : '',
+    ].filter(Boolean).join(' · ') + '.'] });
+  }
+  return out;
+}
+function renderInsights() {
+  const key = range + '|' + inRange().length;
+  if (key === insKey && Date.now() - insAt < 10 * 60000) return;
+  insKey = key; insAt = Date.now();
+  const parts = insights(inRange());
+  $('ins-empty').hidden = parts.length > 0;
+  $('ins-body').innerHTML = parts.map(p => `<div class="ins"><div class="k">${p.title}</div>${p.lines.map(l => `<p class="note">${l}</p>`).join('')}</div>`).join('');
+}
+// the same, for the backup folder (last 30 days)
+function insightsMarkdown() {
+  const keep = range; range = 30;
+  const parts = insights(inRange()); range = keep;
+  const plain = x => x.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n));
+  return ['# Breathfold insights', '', `_Last 30 days, written by the Breathfold Monitor on ${new Date().toLocaleString()}._`, '',
+    ...parts.flatMap(p => [`## ${p.title}`, '', ...p.lines.map(l => '- ' + plain(l)), ''])].join('\n');
+}
+
 // everything kept, for analysis elsewhere: settings, every day, every recovery and every raw reading
 async function exportBlob() {
   await flushRaw();
@@ -1529,9 +1724,12 @@ function downloadCSV() {
 
 // ---- weekly backup to a folder you pick once (e.g. Documents\journaling). Chrome only lets a page write to a
 // folder chosen in its own folder picker; the choice is kept in IndexedDB (chrome.storage can't hold it).
-// Each backup is a full JSON export, plus the journal as a readable Markdown file. The last BACKUP_KEEP
-// backups are kept; older breathfold-backup-*.json files in that folder are removed.
-const BACKUP_EVERY = 7 * 24 * 3600e3, BACKUP_KEEP = 4;
+// The data goes in a `breathfold-data` folder inside it, one file per month (that month's days and every raw
+// reading from the band), so each backup stays small: a week rewrites only this month and last month, plus any
+// older month whose days changed since (a Fitbit refetch, say) or whose file is missing. Settings go in
+// breathfold-settings.json (the Fitbit client secret and tokens left out), and the journal is written next to
+// your other notes as readable Markdown, breathfold-journal.md.
+const BACKUP_EVERY = 7 * 24 * 3600e3, BACKUP_SUB = 'breathfold-data';
 let backupBusy = false;
 function idb(mode, fn) {
   return new Promise((res, rej) => {
@@ -1545,13 +1743,23 @@ function idb(mode, fn) {
   });
 }
 const backupDir = () => idb('readonly', st => st.get('backupDir'));
-function journalMarkdown(all) {
+const monthOf = day => day.slice(0, 7);
+const prevMonth = () => { const d = new Date(dayKey(Date.now()) + 'T12:00'); d.setMonth(d.getMonth() - 1, 1); return dayKey(d.getTime() + DAY_START_H * 3600e3).slice(0, 7); };
+// an older month changed after it was backed up: noted, so the next backup rewrites it
+let dirtyMonths = null;
+async function markDirty(day) {
+  const m = monthOf(day);
+  if (m >= prevMonth()) return;                // those are rewritten every time anyway
+  if (!dirtyMonths) dirtyMonths = new Set((await store.get('backupDirty')).backupDirty || []);
+  if (dirtyMonths.has(m)) return;
+  dirtyMonths.add(m); await store.set({ backupDirty: [...dirtyMonths] });
+}
+function journalMarkdown(recs) {
   const out = ['# Breathfold journal', '', `_Written by the Breathfold Monitor on ${new Date().toLocaleString()}. Newest day first._`, ''];
-  const days = Object.keys(all).filter(k => k.startsWith('d:')).sort().reverse();
-  for (const k of days) {
-    const list = (all[k].checkins || []).filter(c => !c.skipped).sort((a, b) => (a.answered || a.t) - (b.answered || b.t));
+  for (const rec of [...recs].sort((a, b) => b.day.localeCompare(a.day))) {
+    const list = (rec.checkins || []).filter(c => !c.skipped).sort((a, b) => (a.answered || a.t) - (b.answered || b.t));
     if (!list.length) continue;
-    out.push(`## ${k.slice(2)}`, '');
+    out.push(`## ${rec.day}`, '');
     for (const c of list) {
       const bits = CHECKIN_Q.filter(([q]) => c[q] != null).map(([q, l]) => `${l.toLowerCase()} ${c[q]}`);
       if (c.hr) bits.push(`${c.hr} bpm`);
@@ -1568,7 +1776,25 @@ async function writeFile(dir, name, data) {
   const w = await f.createWritable();
   await w.write(data); await w.close();
 }
-async function runBackup(interactive) {
+// one month: its day records and the raw readings of every hour that falls in it
+async function monthData(m) {
+  const days = {};
+  for (const [day, rec] of histCache) if (monthOf(day) === m) days[day] = rec;
+  const [y, mo] = m.split('-').map(Number);
+  const from = new Date(y, mo - 1, 1, DAY_START_H).getTime(), to = new Date(y, mo, 1, DAY_START_H).getTime();
+  const keys = [];
+  for (let h = Math.floor(from / 3600e3); h < Math.ceil(to / 3600e3); h++) keys.push('r:' + h);
+  const raw = {};
+  for (let i = 0; i < keys.length; i += 200) Object.assign(raw, await store.get(keys.slice(i, i + 200)));
+  return { exported: new Date().toISOString(), format: 'breathfold-monitor-month-1', month: m, days, raw };
+}
+async function settingsData() {
+  const keys = chrome.storage.local.getKeys ? (await chrome.storage.local.getKeys()).filter(k => !/^[dr]:/.test(k)) : null;
+  const got = keys ? await store.get(keys) : Object.fromEntries(Object.entries(await chrome.storage.local.get(null)).filter(([k]) => !/^[dr]:/.test(k)));
+  delete got.fitbitAuth;                       // client secret and tokens stay out of the file
+  return { exported: new Date().toISOString(), format: 'breathfold-monitor-settings-1', ...got };
+}
+async function runBackup(interactive, everything) {
   if (backupBusy) return;
   const dir = await backupDir().catch(() => null);
   if (!dir) return renderBackup();
@@ -1585,14 +1811,30 @@ async function runBackup(interactive) {
   }
   backupBusy = true; renderBackup('backing up…');
   try {
-    const { blob, all } = await exportBlob();
-    const day = dayKey(Date.now());
-    await writeFile(dir, `breathfold-backup-${day}.json`, blob);
-    await writeFile(dir, 'breathfold-journal.md', journalMarkdown(all));
+    await flushRaw();
+    if (today) histCache.set(today.day, today);
+    const sub = await dir.getDirectoryHandle(BACKUP_SUB, { create: true });
+    const have = new Set();
+    for await (const [name, h] of sub.entries()) if (h.kind === 'file') have.add(name);
+    const { backupDirty = [] } = await store.get('backupDirty');
+    const recent = prevMonth(), months = [...new Set([...histCache.keys()].map(monthOf))].sort();
+    let n = 0;
+    for (const m of months) {
+      const name = `breathfold-${m}.json`;
+      if (!everything && m < recent && have.has(name) && !backupDirty.includes(m)) continue;
+      renderBackup(`backing up ${m}…`);
+      await writeFile(sub, name, new Blob([JSON.stringify(await monthData(m))], { type: 'application/json' }));
+      n++;
+    }
+    await writeFile(sub, 'breathfold-settings.json', JSON.stringify(await settingsData()));
+    await writeFile(dir, 'breathfold-journal.md', journalMarkdown([...histCache.values()]));
+    await writeFile(dir, 'breathfold-insights.md', insightsMarkdown());
+    // full backups from the first version of this feature, superseded by the monthly files
     const old = [];
     for await (const [name, h] of dir.entries()) if (h.kind === 'file' && /^breathfold-backup-\d{4}-\d{2}-\d{2}\.json$/.test(name)) old.push(name);
-    for (const name of old.sort().reverse().slice(BACKUP_KEEP)) await dir.removeEntry(name).catch(() => {});
-    await store.set({ backupLast: Date.now(), backupErr: null });
+    for (const name of old) await dir.removeEntry(name).catch(() => {});
+    dirtyMonths = new Set();
+    await store.set({ backupLast: Date.now(), backupErr: null, backupDirty: [], backupMonths: n });
   } catch (e) {
     await store.set({ backupErr: String(e.message || e) });
   } finally { backupBusy = false; }
@@ -1609,10 +1851,11 @@ async function renderBackup(state) {
   $('bk-choose').textContent = dir ? 'Change folder…' : 'Choose backup folder…';
   $('bk-now').hidden = !dir;
   $('bk-now').textContent = dir && perm !== 'granted' ? 'Allow backup' : 'Back up now';
+  $('bk-now').title = 'Shift-click to rewrite every month, not just the recent ones';
   const when = t => new Date(t).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
   $('bk-status').textContent = !dir ? 'No backup folder yet. Pick one (for example Documents\\journaling) and a backup is written every week.'
-    : state === 'backing up…' ? `Backing up to ${dir.name}…`
-    : `Weekly backup to “${dir.name}”. ` + (backupLast ? `Last: ${when(backupLast)}, next: ${when(backupLast + BACKUP_EVERY)}.` : 'None yet.')
+    : state?.startsWith('backing up') ? `${state[0].toUpperCase() + state.slice(1)} (to ${dir.name})`
+    : `Weekly backup to “${dir.name}”: the journal (breathfold-journal.md), the insights for the last 30 days (breathfold-insights.md) and the data, month by month, in ${BACKUP_SUB}. ` + (backupLast ? `Last: ${when(backupLast)}, next: ${when(backupLast + BACKUP_EVERY)}.` : 'None yet.')
       + (perm !== 'granted' ? ' Chrome needs your OK again: click “Allow backup”.' : '')
       + (backupErr ? ` Last try failed: ${backupErr}` : '');
 }
@@ -1623,6 +1866,6 @@ $('bk-choose').addEventListener('click', async () => {
     await runBackup(true);
   } catch (e) { if (e.name !== 'AbortError') $('bk-status').textContent = 'Could not use that folder: ' + e.message; }
 });
-$('bk-now').addEventListener('click', () => runBackup(true));
+$('bk-now').addEventListener('click', e => runBackup(true, e.shiftKey));   // Shift-click rewrites every month
 backupCheck();
 setInterval(backupCheck, 3600e3);

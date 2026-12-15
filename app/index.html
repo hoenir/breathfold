@@ -1391,6 +1391,7 @@ void main(){
         hb: st.start == null ? null : Math.round(st.start), ha: st.end == null ? null : Math.round(st.end),
         d5: r1d(st.d5), t10: st.t10 == null ? null : Math.round(st.t10 / f), r0: r1d(r0), r1: r1d(r1) });
       store.set('unfolding-star-history', hist.slice(0, 50));
+      tellMonitor(s, hist[0]);
     }
     renderHistory();
     $('results').hidden = false;
@@ -1475,6 +1476,16 @@ void main(){
     $('r-close').focus();
   }
 
+  // inside the Monitor, every finished session is also kept there (with its day, in its backups), along with the
+  // pattern and the heart rate in 10-second steps; here it only keeps the last 50
+  function tellMonitor(s, entry) {
+    if (!embedded) return;
+    const bins = new Map();
+    for (const [t, bpm] of s.samples) { const k = Math.floor(t / 10); const b = bins.get(k) || [0, 0]; b[0] += bpm; b[1]++; bins.set(k, b); }
+    const trace = [...bins].map(([k, [sum, n]]) => [k * 10, Math.round(sum / n * 10) / 10]);
+    parent.postMessage({ type: 'breathfold-session', entry: { ...entry, kind: s.kind || 'pattern', pattern: $('pattern').value, trace } }, '*');
+  }
+
   // ---- results card
   function showResults(s) {
     if (s.kind === 'recover') return showRecoverResults(s);
@@ -1540,6 +1551,7 @@ void main(){
         hb: hb == null ? null : Math.round(hb), ha: ha == null ? null : Math.round(ha),
         sw: r1(swing), b: r1(b?.value), a: r1(a?.value) });
       store.set('unfolding-star-history', hist.slice(0, 50));
+      tellMonitor(s, hist[0]);
     }
     renderHistory();
     $('results').hidden = false;
