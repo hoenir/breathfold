@@ -223,6 +223,7 @@ async function flushMinute() {
   }
   await saveDay(rec);
   flushRaw();
+  await keepMinuteVar(m.k - 1);
   renderHistory();
 }
 
@@ -1211,7 +1212,7 @@ function dayJournal(rec) {
   if (!navigator.bluetooth) { status('This Chrome has no Web Bluetooth'); $('connect').disabled = true; }
   else autoReconnect();
   render();
-  initHistory();
+  initHistory().then(vmBackfill);
   setInterval(() => { const cur = baseline?.done && connected ? current() : null; checkBaseline(cur); render(cur); }, 15000);
 })();
 
@@ -1302,7 +1303,7 @@ function renderHistory() {
   const rec = histCache.get(selDay);
   $('day-title').textContent = dayLabel(selDay, true);
   $('day-chart').innerHTML = dayDetailSVG(rec) || '<p class="note">No heart-rate data on this day.</p>';
-  $('day-act').innerHTML = dayAlerts(rec) + dayJournal(rec) + daySessions(rec) + dayFit(rec) + dayCal(rec) + dayActivity(rec);
+  $('day-act').innerHTML = dayAlerts(rec) + dayJournal(rec) + daySessions(rec) + dayFit(rec) + dayCal(rec) + dayWriting(rec) + dayActivity(rec);
   document.querySelectorAll('#hist-rows tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.day === selDay));
   const at = days.indexOf(selDay);
   $('day-prev').disabled = at <= 0; $('day-next').disabled = at < 0 || at >= days.length - 1;
@@ -1553,6 +1554,106 @@ function daySessions(rec) {
   return `<p class="note">Breathing: ${ss.map(x => `${clock(x.t)} ${SESSION_KIND[x.kind] || 'Breathing'}${x.kind === 'pattern' && x.pattern && x.pattern !== 'pattern' ? ` (${esc(x.pattern)})` : ''}${x.min != null ? ` ${Math.round(x.min)} min` : ''}${x.hrBefore != null && x.hrAfter != null ? `, ${x.hrBefore} → ${x.hrAfter} bpm` : ''}`).join(' · ')}</p>`;
 }
 
+// ---- variability minute by minute: how much heart rate wobbles around its own 30-second mean within each
+// minute (the same measure as the stand-in variability, over one minute). With a heart-rate-only band it mostly
+// follows the breath, so it drops when breathing goes shallow or stops, as in writing apnea. Kept per day as
+// `vm`: [[minute, bpm]]; days before this was added are filled in once from the raw readings.
+function minuteWobble(pts, from, to) {
+  // pts: [t, bpm] in time order; residuals from the ±15 s mean, for readings in [from, to) with a well-filled window
+  const out = new Map();
+  let lo = 0, hi = 0, sum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [t, b] = pts[i];
+    while (hi < pts.length && pts[hi][0] <= t + 15000) sum += pts[hi++][1];
+    while (pts[lo][0] < t - 15000) sum -= pts[lo++][1];
+    if (t < from || t >= to || hi - lo < 20) continue;
+    const k = Math.floor(t / 60000);
+    (out.get(k) || out.set(k, []).get(k)).push(b - sum / (hi - lo));
+  }
+  const vm = [];
+  for (const [k, r] of out) if (r.length >= 40) vm.push([k, +sd(r).toFixed(3)]);
+  return vm.sort((a, b) => a[0] - b[0]);
+}
+async function keepMinuteVar(k) {
+  const pts = samples.filter(p => p.t >= k * 60000 - 15000 && p.t < (k + 1) * 60000 + 15000).map(p => [p.t, p.bpm]);
+  const [x] = minuteWobble(pts, k * 60000, (k + 1) * 60000);
+  if (!x) return;
+  const day = dayKey(k * 60000), rec = day === (await ensureToday()).day ? today : (histCache.get(day) || await loadDay(day));
+  if ((rec.vm ||= []).length && rec.vm[rec.vm.length - 1][0] >= k) return;
+  rec.vm.push(x);
+  await saveDay(rec);
+}
+// once: earlier days, from the raw readings kept since they started
+async function vmBackfill() {
+  const { vmV } = await store.get('vmV');
+  if (vmV === 1) return;
+  const { days = [] } = await store.get('days');
+  for (const day of days) {
+    if (day === dayKey(Date.now())) continue;
+    const rec = histCache.get(day) || await loadDay(day);
+    if (rec.vm?.length) continue;
+    const from = Date.parse(day + 'T00:00') + DAY_START_H * 3600e3, to = from + 24 * 3600e3;
+    const keys = [];
+    for (let h = Math.floor(from / 3600e3) - 1; h <= Math.floor(to / 3600e3); h++) keys.push('r:' + h);
+    const got = await store.get(keys), pts = [];
+    for (const key of keys) if (got[key]) for (const [dt, bpm] of got[key].s) pts.push([got[key].t0 + dt, bpm]);
+    if (!pts.length) continue;
+    pts.sort((a, b) => a[0] - b[0]);
+    rec.vm = minuteWobble(pts, from, to);
+    if (rec.vm.length) await saveDay(rec);
+  }
+  await store.set({ vmV: 1 });
+  insKey = ''; renderHistory();
+}
+
+// what each minute was, for writing: typing in a writing place (email, documents, Claude) or elsewhere in Chrome;
+// in a writing program outside Chrome (where typing can't be counted, so only that it was in front and you were
+// active); or at the desk without typing (the comparison)
+const WRITE_CTX = [
+  ['email', 'email', /^(mail\.google\.com|outlook\.(office|office365|live)\.com)$/, /^(outlook|olk|thunderbird)$/i],
+  ['docs', 'documents', /^docs\.google\.com$/, /^(winword|soffice.*)$/i],
+  ['claude', 'Claude', /^claude\.ai$/, /^claude$/i],
+];
+function writeMinutes(rec) {
+  const acts = new Map((rec.act || []).map(a => [a.k, a])), aws = new Map(rec.aw || []);
+  const meet = new Set();
+  for (const e of (rec.cal || []).filter(isMeeting)) for (let k = Math.floor(e.start / 60000); k < Math.ceil(e.end / 60000); k++) meet.add(k);
+  const out = [];
+  for (const [k, v] of rec.vm || []) {
+    const a = acts.get(k), row = aws.get(k), prog = row ? topApp(row) : null;
+    if (!a || a.call || meet.has(k)) continue;
+    const site = topSite(a);
+    if ((a.typed || 0) >= 15) {
+      const c = WRITE_CTX.find(x => site && x[2].test(site));
+      out.push({ k, v, kind: 'typing', ctx: c ? c[0] : 'other' });
+    } else if ((a.other || 0) >= 30 && prog && WRITE_CTX.some(x => x[3].test(prog))) {
+      out.push({ k, v, kind: 'program', ctx: WRITE_CTX.find(x => x[3].test(prog))[0] });
+    } else if ((a.active || 0) >= 30 && (a.typed || 0) < 3) out.push({ k, v, kind: 'desk' });
+  }
+  return out;
+}
+const ctxName = c => WRITE_CTX.find(x => x[0] === c)?.[1] || 'other typing';
+// variability while writing against the rest of the desk time: typical values and the difference in percent
+function writingStats(recs) {
+  const ms = recs.flatMap(writeMinutes), desk = ms.filter(m => m.kind === 'desk').map(m => m.v);
+  if (desk.length < 30) return null;
+  const ref = median(desk), groups = [];
+  const typing = ms.filter(m => m.kind === 'typing');
+  for (const c of [...WRITE_CTX.map(x => x[0]), 'other']) {
+    const t = typing.filter(m => m.ctx === c).map(m => m.v), p = ms.filter(m => m.kind === 'program' && m.ctx === c).map(m => m.v);
+    if (t.length >= 10) groups.push({ ctx: c, kind: 'typing', n: t.length, v: median(t), pct: (median(t) / ref - 1) * 100 });
+    if (p.length >= 10) groups.push({ ctx: c, kind: 'program', n: p.length, v: median(p), pct: (median(p) / ref - 1) * 100 });
+  }
+  const all = typing.map(m => m.v);
+  return { ref, nDesk: desk.length, all: all.length >= 10 ? { n: all.length, v: median(all), pct: (median(all) / ref - 1) * 100 } : null, groups };
+}
+const groupText = g => `${g.kind === 'program' ? `in the ${ctxName(g.ctx)} app` : ctxName(g.ctx)} ${plus(g.pct)}% (${dur(g.n)}${g.kind === 'program' ? ', typing or reading' : ''})`;
+function dayWriting(rec) {
+  const w = writingStats([rec]);
+  if (!w?.all) return '';
+  return `<p class="note">Writing and breathing: variability while typing ${w.all.v.toFixed(2)} against ${w.ref.toFixed(2)} at the desk otherwise (${plus(w.all.pct)}%)${w.groups.length ? ' · ' + w.groups.map(groupText).join(' · ') : ''}</p>`;
+}
+
 // ---- insights: plain arithmetic over the History range, done here; nothing leaves this computer. Each part
 // shows only once there is enough data for it to mean something.
 let insKey = '', insAt = 0;
@@ -1655,6 +1756,19 @@ function insights(days) {
     out.push({ title: 'Tension and heart rate', lines });
   }
 
+  // writing and breathing (writing apnea): variability while typing against the rest of the desk time, and by week
+  const w = writingStats(recs);
+  if (w?.all) {
+    const lines = [`While typing, your heart rate's breath-to-breath wobble is typically ${w.all.v.toFixed(2)} bpm against ${w.ref.toFixed(2)} at the desk otherwise: ${plus(w.all.pct)}%. A drop means shallower or held breathing.`];
+    if (w.groups.length) lines.push('By place: ' + w.groups.map(groupText).join(' · ') + '.');
+    const weeks = new Map();
+    for (const r of recs) { const d = new Date(r.day + 'T12:00'); d.setDate(d.getDate() - (d.getDay() + 6) % 7); const k = d.toISOString().slice(0, 10); (weeks.get(k) || weeks.set(k, []).get(k)).push(r); }
+    const wk = [...weeks].sort().map(([k, rs]) => [k, writingStats(rs)]).filter(([, x]) => x?.all && x.all.n >= 30);
+    if (wk.length > 1) lines.push('By week: ' + wk.map(([k, x]) => `${dayLabel(k)} ${plus(x.all.pct)}%`).join(' · ') + '.');
+    lines.push('Typing is counted only in Chrome; in the Claude, Outlook or Word apps it is time with the app in front while you were active.');
+    out.push({ title: 'Writing and breathing', lines });
+  }
+
   // breathing
   const recov = recs.flatMap(r => r.recoveries || []), sess = recs.flatMap(r => r.sessions || []);
   if (recov.length || sess.length) {
@@ -1700,12 +1814,13 @@ async function exportAll() {
 // every minute in the chosen range, for a spreadsheet
 function downloadCSV() {
   const rows = [['day', 'time', 'heart_rate', 'readings', 'baseline_hr', 'baseline_variability', 'variability_5min', 'suggestion',
-    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind', 'top_program', 'sleep_min_last_night', 'resting_hr_fitbit', 'hrv_fitbit_ms', 'steps_day', 'in_meeting', 'meeting_people', 'meeting_video', 'checkin_tension', 'checkin_energy', 'checkin_mood', 'checkin_note']];
+    'active_s', 'chrome_s', 'other_programs_s', 'top_site', 'tab_switches', 'chrome_switches', 'audio_s', 'call_s', 'typed', 'other_keys', 'scroll_px', 'wheel', 'clicks', 'mouse_px', 'minute_kind', 'top_program', 'sleep_min_last_night', 'resting_hr_fitbit', 'hrv_fitbit_ms', 'steps_day', 'in_meeting', 'meeting_people', 'meeting_video', 'checkin_tension', 'checkin_energy', 'checkin_mood', 'checkin_note', 'variability_1min', 'writing']];
   for (const day of inRange()) {
     const rec = histCache.get(day);
     const vars = new Map(rec.vars), alerts = new Map(rec.alerts.map(a => [Math.floor(a.t / 60000), a]));
     const acts = new Map((rec.act || []).map(a => [a.k, a])), aws = new Map(rec.aw || []);
     const cis = new Map((rec.checkins || []).filter(c => !c.skipped).map(c => [Math.floor(c.answered / 60000), c]));
+    const vm = new Map(rec.vm || []), wm = new Map(writeMinutes(rec).map(m => [m.k, m]));
     const q = x => x == null ? '' : `"${String(x).replace(/"/g, '""')}"`;
     for (const [k, bpm, n] of rec.min) {
       const t = new Date(k * 60000), a = alerts.get(k), base = baseAt(rec, k), x = acts.get(k);
@@ -1714,7 +1829,8 @@ function downloadCSV() {
         x?.active ?? '', x?.chrome ?? '', x?.other ?? '', x ? topSite(x) ?? '' : '', x?.tabs ?? '', x?.apps ?? '', x?.audio ?? '', x?.call ?? '',
         x?.typed ?? '', x?.keys ?? '', x?.scroll ?? '', x?.wheel ?? '', x?.clicks ?? '', x?.move ?? '', x ? minuteKind(x) ?? '' : '', aws.has(k) ? topApp(aws.get(k)) ?? '' : '',
         rec.fit?.sleep?.asleep ?? '', rec.fit?.rhr ?? '', rec.fit?.hrv?.avg ?? '', rec.fit?.steps ?? '', ...(m => m ? [1, m.others, m.video ? 1 : 0] : [0, '', ''])((rec.cal || []).find(e => isMeeting(e) && e.start < (k + 1) * 60000 && e.end > k * 60000)),
-        ...(c => c ? [c.tension ?? '', c.energy ?? '', c.mood ?? '', q(c.note)] : ['', '', '', ''])(cis.get(k))]);
+        ...(c => c ? [c.tension ?? '', c.energy ?? '', c.mood ?? '', q(c.note)] : ['', '', '', ''])(cis.get(k)),
+        vm.get(k) ?? '', (w => !w ? '' : w.kind === 'desk' ? 'desk, not typing' : w.kind === 'program' ? `${w.ctx} app` : `typing ${w.ctx}`)(wm.get(k))]);
     }
   }
   const blob = new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });

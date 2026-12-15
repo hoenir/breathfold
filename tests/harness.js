@@ -15,6 +15,7 @@ const EXPORTS = `global.__t = {
   finishRecovery, openGuide, closeGuide, keepSession, insights, insightsMarkdown, journalMarkdown, runBackup,
   monthData, prevMonth, saveDay, loadDay, ensureToday, dayKey, render, renderHistory, renderInsights, flushRaw,
   alertRow, daySessions, onIdleState, evaluate, set range(v) { range = v; },
+  minuteWobble, writingStats, writeMinutes, vmBackfill, dayWriting,
 };`;
 
 module.exports = function harness({ start = '2026-12-01T09:00:00', input = 'active' } = {}) {
@@ -103,12 +104,12 @@ module.exports = function harness({ start = '2026-12-01T09:00:00', input = 'acti
   h.ready = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setTimeout(r, 5)); h.t.connected = true; };
   h.idle = state => idleCb(state);
   // a band reading every second for `ms`, at `bpm` (a number, or a function called each second)
-  h.feed = async (ms, bpm, { rr } = {}) => {
+  h.feed = async (ms, bpm, { rr, plain } = {}) => {   // plain: no added wobble
     const end = NOW + ms;
     while (NOW < end) {
       NOW += 1000;
       const b = typeof bpm === 'function' ? bpm(NOW) : bpm;
-      const bytes = rr ? [0x10, Math.round(b), ...rr(NOW).flatMap(x => { const v = Math.round(x * 1024 / 1000); return [v & 255, v >> 8]; })] : [0, Math.round(b + Math.sin(NOW / 4000) * 3)];
+      const bytes = rr ? [0x10, Math.round(b), ...rr(NOW).flatMap(x => { const v = Math.round(x * 1024 / 1000); return [v & 255, v >> 8]; })] : [0, Math.round(b + (plain ? 0 : Math.sin(NOW / 4000) * 3))];
       h.t.onData({ target: { value: new DataView(new Uint8Array(bytes).buffer) } });
       if (NOW % 5000 === 0) h.t.recTick();
       await h.t.actTick();
