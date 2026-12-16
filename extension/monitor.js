@@ -1606,13 +1606,15 @@ async function vmBackfill() {
   insKey = ''; renderHistory();
 }
 
-// what each minute was, for writing: typing in a writing place (email, documents, Claude) or elsewhere in Chrome;
+// what each minute was, for writing: typing in a writing place (email, documents, Claude, Gemini) or elsewhere in Chrome;
 // in a writing program outside Chrome (where typing can't be counted, so only that it was in front and you were
 // active); or at the desk without typing (the comparison)
 const WRITE_CTX = [
   ['email', 'email', /^(mail\.google\.com|outlook\.(office|office365|live)\.com)$/, /^(outlook|olk|thunderbird)$/i],
   ['docs', 'documents', /^docs\.google\.com$/, /^(winword|soffice.*)$/i],
   ['claude', 'Claude', /^claude\.ai$/, /^claude$/i],
+  ['gemini', 'Gemini', /^gemini\.google\.com$/, /(?!)/],
+  ['antigravity', 'Antigravity', /(?!)/, /^antigravity( ide)?$/i],
 ];
 function writeMinutes(rec) {
   const acts = new Map((rec.act || []).map(a => [a.k, a])), aws = new Map(rec.aw || []);
@@ -1765,7 +1767,7 @@ function insights(days) {
     for (const r of recs) { const d = new Date(r.day + 'T12:00'); d.setDate(d.getDate() - (d.getDay() + 6) % 7); const k = d.toISOString().slice(0, 10); (weeks.get(k) || weeks.set(k, []).get(k)).push(r); }
     const wk = [...weeks].sort().map(([k, rs]) => [k, writingStats(rs)]).filter(([, x]) => x?.all && x.all.n >= 30);
     if (wk.length > 1) lines.push('By week: ' + wk.map(([k, x]) => `${dayLabel(k)} ${plus(x.all.pct)}%`).join(' · ') + '.');
-    lines.push('Typing is counted only in Chrome; in the Claude, Outlook or Word apps it is time with the app in front while you were active.');
+    lines.push('Typing is counted only in Chrome; in the Claude, Antigravity, Outlook or Word apps it is time with the app in front while you were active.');
     out.push({ title: 'Writing and breathing', lines });
   }
 
