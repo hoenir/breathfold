@@ -92,7 +92,7 @@ function onData(e) {
   const { bpm, rr } = parse(e.target.value);
   if (!(bpm > 0)) return;
   const t = Date.now();
-  lastData = t;
+  lastData = t; staleN = 0;
   samples.push({ t, bpm, rr });
   rawBuf.push([t, bpm, ...rr.map(Math.round)]);
   while (samples.length && samples[0].t < t - KEEP) samples.shift();
@@ -122,7 +122,7 @@ async function attach() {
       catch (err) { try { device.gatt.disconnect(); } catch (e) {} if (n >= 3) throw err; await sleep(600 * n); }
     }
   } finally { attaching = false; }
-  connected = true;
+  connected = true; connectedAt = Date.now(); lostAt = 0;
   guideBand();
   chrome.notifications.clear('reconnect');
   render();
@@ -143,22 +143,54 @@ async function connect() {
   }
 }
 
-// the band dropped out (or was released): keep trying quietly, unless paused
-let retryTimer = null;
+// the band dropped out (or was released): keep trying quietly, unless paused. Every 10 s for the first
+// 3 minutes, then every 30 s; at once when the band is heard advertising (where Chrome allows that) or you come
+// back to the computer
+let retryTimer = null, lostAt = 0;
+async function retryNow() {
+  clearTimeout(retryTimer);
+  if (connected || attaching || !device || stopped) return;
+  if (Date.now() < pausedUntil) { retryTimer = setTimeout(retryNow, pausedUntil - Date.now() + 1000); return; }
+  if (!lostAt) lostAt = Date.now();
+  status('Signal lost, reconnecting…');
+  try { await attach(); }
+  catch (e) {
+    const wait = Date.now() - lostAt < 3 * 60000 ? 10000 : 30000;
+    status(`Band not reachable${lastData ? ` since ${clock(lastData)}` : ''}; trying again every ${wait / 1000} s`);
+    retryTimer = setTimeout(retryNow, wait);
+  }
+}
 function onDisconnect() {
   connected = false;
   guideBand();
   render();
   clearTimeout(retryTimer);
   if (stopped) { status('Disconnected'); return; }
-  const retry = async () => {
-    if (connected || !device) return;
-    if (Date.now() < pausedUntil) { retryTimer = setTimeout(retry, pausedUntil - Date.now() + 1000); return; }
-    status('Signal lost, reconnecting…');
-    try { await attach(); } catch (e) { status(`Band not reachable${lastData ? ` since ${clock(lastData)}` : ''}; trying again every 30 s`); retryTimer = setTimeout(retry, 30000); }
-  };
-  retryTimer = setTimeout(retry, 3000);
+  lostAt = lostAt || Date.now();
+  listenForBand();
+  retryTimer = setTimeout(retryNow, 3000);
 }
+// hear the band advertise again (Chrome's watchAdvertisements, where available) and reconnect right then
+let listening = false;
+async function listenForBand() {
+  if (listening || !device?.watchAdvertisements) return;
+  try {
+    if (!device._heard) { device.addEventListener('advertisementreceived', () => { if (!connected && !attaching) retryNow(); }); device._heard = true; }
+    await device.watchAdvertisements(); listening = true;
+  } catch (e) {}
+}
+// connected, but nothing comes in: the link has gone stale, so drop it and connect again. After 90 s of
+// silence, then waiting twice as long each time it stays silent (a band lying on the desk), up to 12 minutes
+let connectedAt = 0, staleN = 0;
+function bandWatch() {
+  const now = Date.now(), quiet = now - Math.max(lastData, connectedAt);
+  if (!connected || attaching || stopped || now < pausedUntil || quiet <= 90000 * 2 ** Math.min(staleN, 3)) return false;
+  staleN++;
+  status(`No readings for ${Math.round(quiet / 1000)} s, reconnecting…`);
+  try { device.gatt.disconnect(); } catch (e) {}
+  return true;
+}
+setInterval(bandWatch, 15000);
 
 // after a Chrome restart, reconnect to the band chosen before without the picker, where Chrome allows it
 async function autoReconnect() {
@@ -172,12 +204,17 @@ async function autoReconnect() {
       if (d) {
         device = d; device.addEventListener('gattserverdisconnected', onDisconnect);
         status('Reconnecting to your band…');
-        await attach();
+        try { await attach(); } catch (e) { onDisconnect(); }   // asleep or out of reach: keep trying
         return;
       }
     } catch (e) {}
   }
-  // Chrome needs a click to reach the band again
+  remindReconnect();
+}
+// Chrome needs a click to reach the band again; asked at start and again when you come back to the computer
+let remindedAt = 0;
+function remindReconnect() {
+  remindedAt = Date.now();
   chrome.notifications.create('reconnect', {
     type: 'basic', iconUrl: 'icon-128.png', title: 'Breathfold Monitor',
     message: 'Click to reconnect your heart-rate band.', buttons: [{ title: 'Reconnect' }],
@@ -281,6 +318,8 @@ async function onIdleState(st) {
   userActive = true;
   const away = awaySince; awaySince = null;
   if (away != null) backAt = now;
+  // back at the computer: try the band at once (or ask for the click Chrome needs, at most every 30 min)
+  if (!connected && !stopped && now >= pausedUntil) { if (device) retryNow(); else if (knownDevice && now - remindedAt > 30 * 60000) remindReconnect(); }
   if (guideOpen) guideSeen = now;          // sitting still with the breathing guide isn't being away
   if (away != null && now - away >= settings.checkinAway * 60000 && guideSeen < away) offerCheckin('back');
   if (away != null && now - away >= AWAY_MS && guideSeen < away && baseline?.done && baseline.end <= away && baseline.day === dayKey(now)) await startBaseline('back');

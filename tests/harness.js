@@ -16,6 +16,7 @@ const EXPORTS = `global.__t = {
   monthData, prevMonth, saveDay, loadDay, ensureToday, dayKey, render, renderHistory, renderInsights, flushRaw,
   alertRow, daySessions, onIdleState, evaluate, set range(v) { range = v; },
   minuteWobble, writingStats, writeMinutes, vmBackfill, dayWriting,
+  bandWatch, retryNow, attach, get statusText() { return $('status').textContent; },
 };`;
 
 module.exports = function harness({ start = '2026-12-01T09:00:00', input = 'active' } = {}) {
